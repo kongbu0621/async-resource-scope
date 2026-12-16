@@ -347,3 +347,67 @@ test('retained handles still join their original completion after terminal clean
   assert.equal(report, await s.close())
   assert.equal(calls, 3)
 })
+
+test('synchronous fluent callbacks cannot yield to a queued writer', async () => {
+  const { EventEmitter } = await import('node:events')
+  const emitter = new EventEmitter(), s = new ResourceScope(), events = []
+  const listener = () => events.push('writer reached a live listener')
+  emitter.on('first', listener).on('last', listener)
+  s.defer('first', () => emitter.off('first', listener))
+  s.defer('non-callable then', () => ({ then: 0 }))
+  s.defer('last', () => emitter.off('last', listener))
+  s.defer('done', () => { events.push('done') })
+  queueMicrotask(() => { events.push('writer'); emitter.emit('last') })
+  const closed = s.close()
+  assert.deepEqual(events, ['done'])
+  assert.deepEqual(await closed, [])
+  assert.deepEqual(events, ['done', 'writer'])
+})
+
+test('observe a foreign thenable once with the original receiver and first settlement', async () => {
+  const gate = Promise.withResolvers(), s = new ResourceScope(), cause = Error('first')
+  let reads = 0, calls = 0, released = false
+  const result = new Proxy({
+    get then() {
+      assert.equal(++reads, 1)
+      return function (resolve, reject) {
+        assert.equal(this, result)
+        calls++
+        gate.promise.then(() => { reject(cause); resolve(); reject(Error('ignored')) })
+      }
+    },
+  }, { getPrototypeOf() { throw Error('thenables need no prototype inspection') } })
+  s.task('wait', () => result)
+  s.own('asset', {}, () => { released = true })
+  const closing = s.close()
+  await nextTurn()
+  assert.equal(released, false)
+  assert.equal(calls, 1)
+  gate.resolve()
+  assert.deepEqual(await closing, [{ resource: 'wait', error: cause }])
+  assert.equal(released, true)
+  assert.equal(reads, 1)
+})
+
+test('a shadowed then cannot finish a native promise before the actual work settles', async () => {
+  for (const path of ['task', 'early', 'acquired', 'late']) {
+    const s = new ResourceScope(), work = Promise.withResolvers(), started = Promise.withResolvers()
+    const events = []
+    work.promise.then = done => done()
+    const pending = () => { started.resolve(); return work.promise }
+    let late
+    if (path === 'task') s.task('task', pending)
+    if (path === 'early') void s.defer('early', pending).release()
+    if (path === 'acquired') await s.acquire('acquired', async () => 1, pending)
+    if (path === 'late') late = s.acquire('late', async () => 1, pending)
+    s.defer('tail', () => { events.push('tail') }, 300)
+    const closing = s.close()
+    if (late) await assert.rejects(late, /owner began closing/)
+    await started.promise
+    await nextTurn()
+    assert.deepEqual(events, [], path)
+    work.resolve()
+    assert.deepEqual(await closing, [])
+    assert.deepEqual(events, ['tail'])
+  }
+})

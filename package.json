@@ -24,5 +24,5 @@
     "test:pack": "node test/pack.mjs",
     "prepack": "npm run build"
   },
-  "devDependencies": { "typescript": "5.9.3" }
+  "devDependencies": { "@types/node": "24.10.1", "typescript": "5.9.3" }
 }

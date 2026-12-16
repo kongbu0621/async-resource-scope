@@ -6,7 +6,7 @@ import { ResourceScope } from '@kongbu0621/async-resource-scope'
 
 if (!global.gc) throw Error('Run node --expose-gc test/retention.mjs')
 const handles = []
-const refs = { unrelated: [], factory: [], delivery: [], value: [], disposer: [] }
+const refs = { unrelated: [], factory: [], delivery: [], value: [], disposer: [], child: [] }
 
 function observe(group, object) {
   refs[group].push(new WeakRef(object))
@@ -59,12 +59,19 @@ for (const mode of ['disown', 'early', 'failed', 'async']) {
   for (let i = 0; i < 200; i++) await keepHandle(mode)
 }
 const scope = new ResourceScope()
+async function closeChild(i) {
+  const child = observe('child', scope.child(String(i), new ResourceScope()))
+  if (i % 5 === 0) child.defer('file', () => { throw i })
+  await child.close()
+}
+for (let i = 0; i < 1000; i++) await closeChild(i)
 for (let i = 0; i < 500; i++) {
   await observe('delivery', scope.acquire('item', factory(), disposer()))
 }
 await sample('open')
 assert.equal(disposed, 0)
-assert.deepEqual(await scope.close(), [])
+assert.deepEqual(await scope.close(), Array.from({ length: 200 }, (_, i) =>
+  ({ resource: (i * 5) + '/file', error: i * 5 })))
 assert.equal(disposed, 500)
 await sample('closed')
 for (const h of handles) {

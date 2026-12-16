@@ -238,3 +238,33 @@ test('all five-node direct wait graphs report exactly one error per cycle', asyn
     for (const item of nested) assert.match(item.error.message, /Circular resource wait/)
   }
 })
+
+test('deep release and close preserve the initiating async context across stack boundaries', async () => {
+  const { AsyncLocalStorage } = await import('node:async_hooks')
+  const context = new AsyncLocalStorage()
+  for (const mode of ['release', 'close']) {
+    const root = new ResourceScope(), chain = [], starts = [], ends = []
+    const run = i => context.run(i, () => mode === 'close' ? chain[i].close() : chain[i].release())
+    const size = 200
+    for (let i = 0; i < size; i++) {
+      const action = () => {
+        starts.push(context.getStore())
+        const next = i + 1 < size ? run(i + 1) : Promise.resolve()
+        return next.then(() => { ends.push(context.getStore()) })
+      }
+      if (mode === 'release') chain.push(root.defer(String(i), action))
+      else {
+        const scope = new ResourceScope()
+        scope.defer(String(i), action)
+        chain.push(scope)
+      }
+    }
+    const pending = run(0)
+    assert.equal(context.getStore(), undefined)
+    await pending
+    assert.deepEqual(starts, [...chain.keys()])
+    assert.deepEqual(ends, [...chain.keys()].reverse())
+    assert.equal(context.getStore(), undefined)
+    assert.deepEqual(await root.close(), [])
+  }
+})

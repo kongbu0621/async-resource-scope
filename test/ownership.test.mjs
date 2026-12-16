@@ -273,3 +273,94 @@ test('a pending early release from an open parent does not imply waiting on pare
   assert.deepEqual(await closing, [])
   assert.deepEqual(calls, ['clean'])
 })
+
+test('settled children do not insert a yield between synchronous parent cleanups', async () => {
+  const parent = new ResourceScope(), events = []
+  const original = Error('original')
+  parent.defer('first', () => { events.push('first'); throw 1 }, 10)
+  const good = parent.child('good', new ResourceScope(), 20)
+  const bad = parent.child('bad', new ResourceScope(), 20)
+  bad.defer('file', () => { events.push('file'); throw original })
+  parent.defer('last', () => { events.push('last'); throw 2 }, 30)
+  assert.deepEqual(await bad.close(), [{ resource: 'file', error: original }])
+  assert.deepEqual(await good.close(), [])
+
+  queueMicrotask(() => { events.push('writer') })
+  const closed = parent.close()
+  assert.deepEqual(events, ['file', 'first', 'last'])
+  const report = await closed
+  assert.deepEqual(events, ['file', 'first', 'last', 'writer'])
+  assert.deepEqual(report, [
+    { resource: 'first', error: 1 },
+    { resource: 'bad/file', error: original },
+    { resource: 'last', error: 2 },
+  ])
+  assert.equal(report[1].error, original)
+  assert.equal(await bad.close().then(items => items[0].error), original)
+})
+
+test('independent child completion during a parent drain keeps original phases and paths', async () => {
+  const parent = new ResourceScope(), events = []
+  const gate = Promise.withResolvers(), pending = Promise.withResolvers()
+  const first = parent.child('first', new ResourceScope(), 10)
+  const later = parent.child('later', new ResourceScope(), 20)
+  const nested = later.child('nested', new ResourceScope())
+  parent.defer('hold', () => gate.promise)
+  first.defer('fail', () => pending.promise)
+  nested.defer('error', () => { events.push('nested'); throw 2 })
+  parent.defer('last', () => { events.push('last') }, 30)
+  const closed = parent.close()
+  const active = first.close()
+  assert.deepEqual(await later.close(), [{ resource: 'nested/error', error: 2 }])
+  gate.resolve()
+  await Promise.resolve()
+  assert.deepEqual(events, ['nested'])
+  pending.reject(1)
+  assert.deepEqual(await active, [{ resource: 'fail', error: 1 }])
+  assert.deepEqual(await closed, [
+    { resource: 'first/fail', error: 1 },
+    { resource: 'later/nested/error', error: 2 },
+  ])
+  assert.deepEqual(events, ['nested', 'last'])
+})
+
+test('four children in every combination of early, concurrent and parent-driven close', async () => {
+  for (let code = 0; code < 4 ** 4; code++) {
+    const parent = new ResourceScope(), hold = Promise.withResolvers()
+    parent.defer('hold', () => hold.promise)
+    const items = [20, 10, 20, 10].map((phase, i) => {
+      const mode = Math.floor(code / 4 ** i) % 4
+      const child = parent.child(String(i), new ResourceScope(), phase)
+      const cause = Error(String(i)), gate = Promise.withResolvers()
+      const item = { child, mode, cause, gate, calls: 0 }
+      child.defer('work', async () => {
+        item.calls++
+        await gate.promise
+        throw cause
+      })
+      return item
+    })
+    for (const item of items) {
+      if (item.mode === 0) {
+        item.gate.resolve()
+        await item.child.close()
+      } else if (item.mode === 1) void item.child.close()
+    }
+    const closed = parent.close()
+    for (const item of items) if (item.mode === 2) void item.child.close()
+    hold.resolve()
+    for (const item of [...items].reverse()) {
+      item.gate.resolve()
+      await Promise.resolve()
+    }
+    const report = await closed
+    assert.equal(report, await parent.close())
+    assert.deepEqual(report.map(f => f.resource), ['1/work', '3/work', '0/work', '2/work'])
+    for (const [position, index] of [1, 3, 0, 2].entries()) {
+      const item = items[index]
+      assert.equal(report[position].error, item.cause)
+      assert.equal((await item.child.close())[0].error, item.cause)
+      assert.equal(item.calls, 1)
+    }
+  }
+})

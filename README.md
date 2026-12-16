@@ -6,7 +6,7 @@
 
 ## 从源码运行
 
-在本仓根目录使用 Node.js 24 和 npm。TypeScript 已固定为开发依赖。
+在本仓根目录使用 Node.js 24 和 npm。TypeScript 与 Node.js 类型定义仅用于开发。运行时只使用 Node.js 内置功能，安装本包无需额外安装类型包。
 
 ```sh
 npm ci
