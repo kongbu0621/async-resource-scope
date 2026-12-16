@@ -364,3 +364,38 @@ test('four children in every combination of early, concurrent and parent-driven 
     }
   }
 })
+
+test('owner joins actual work even if an observer changes the public promise', async () => {
+  const { setImmediate: nextTurn } = await import('node:timers/promises')
+  class Decorated extends Promise {
+    then(resolve) { resolve(); return Promise.resolve() }
+  }
+  for (const kind of ['release', 'child']) {
+    const owner = new ResourceScope(), gate = Promise.withResolvers(), events = []
+    const cause = Error(kind)
+    const dispose = () => { events.push('start'); return gate.promise }
+    let observed
+    if (kind === 'release') {
+      const handle = owner.defer('item', dispose)
+      observed = handle.release()
+      assert.equal(handle.release(), observed)
+    } else {
+      const child = owner.child('child', new ResourceScope(), 0)
+      child.defer('item', dispose)
+      observed = child.close()
+      assert.equal(child.close(), observed)
+    }
+    // Changing the observer's then and constructor must not signal the owner.
+    Object.setPrototypeOf(observed, Decorated.prototype)
+    owner.defer('tail', () => { events.push('tail') }, 1)
+    const closing = owner.close()
+    closing.then(() => { events.push('closed') })
+    await nextTurn()
+    assert.deepEqual(events, ['start'], kind)
+    gate.reject(cause)
+    const report = await closing
+    assert.deepEqual(events, ['start', 'tail', 'closed'])
+    assert.deepEqual(report, [{ resource: kind === 'release' ? 'item' : 'child/item', error: cause }])
+    assert.equal(report[0].error, cause)
+  }
+})

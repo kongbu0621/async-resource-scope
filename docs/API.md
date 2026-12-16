@@ -29,7 +29,9 @@ import type { CleanupFailure, CleanupReport, ResourceHandle } from '@kongbu0621/
 
 普通同步清理保持原顺序。JavaScript 回调若顺带返回普通对象（例如 `emitter.off()` 返回的事件发射器），只要它没有可调用的 `then`，清理就同步完成。异步回调需要返回覆盖完整工作期的承诺。
 
-对于原生 Promise，包括来自 Node.js `vm` 的实例及 Promise 子类，组件等待其内部状态落定。不要依赖重写实例的 `then` 来启动工作或变换结果。普通的非原生 thenable 仍按其 `then` 方法处理。
+对于原生 Promise，包括来自 Node.js `vm` 的实例及 Promise 子类，组件等待其内部状态落定。子类须允许内置的 `Promise.prototype.then` 正常订阅。不要依赖重写实例的 `then` 来启动工作或变换结果。普通的非原生 thenable 仍按其 `then` 方法处理。
+
+作用域通过私有通知确认每项清理完成。公开的 `release()` 和子域 `close()` Promise 供调用者观察进度。仅在这些 Promise 的 `.then()` 中追加工作，不会延长原条目的清理期。需要等待的工作应包含在原回调返回的承诺里。
 
 非常深的回调链里，嵌套调用的 `release()` 和 `close()` 会先占有执行权，实际回调可能在调用栈回退后、同一轮同步执行中启动。此时保留发起调用时的 Node.js 异步上下文。要判断完成，请等待返回的 Promise。一个句柄完成只能说明该条目处理完毕，不能说明其他作用域已关闭。
 

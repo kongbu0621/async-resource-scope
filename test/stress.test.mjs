@@ -268,3 +268,24 @@ test('deep release and close preserve the initiating async context across stack 
     assert.deepEqual(await root.close(), [])
   }
 })
+
+test('20,000 late tasks can join one queued release without hiding a real cycle', async () => {
+  const scope = new ResourceScope(), gate = Promise.withResolvers(), events = []
+  let started = 0
+  scope.defer('start', () => {
+    for (let i = 0; i < 20000; i++) {
+      scope.task('waiter', () => { started++; return shared.release() }, i % 2 ? 10 : 100)
+    }
+    scope.task('back edge', () => later.release(), 100)
+  }, 0)
+  const shared = scope.defer('shared', () => { events.push('shared'); return gate.promise }, 10)
+  const later = scope.defer('later', () => { events.push('later') }, 200)
+  const closing = scope.close()
+  assert.equal(started, 20000)
+  assert.deepEqual(events, ['shared'])
+  gate.resolve()
+  const report = await closing
+  assert.deepEqual(events, ['shared', 'later'])
+  assert.deepEqual(report.map(item => item.resource), ['back edge'])
+  assert.match(report[0].error.message, /Circular resource wait/)
+})

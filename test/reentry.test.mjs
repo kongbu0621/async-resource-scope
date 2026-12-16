@@ -40,7 +40,11 @@ test('reentry from promise initialization sees the original close before any dra
 })
 
 test('a close inside registration cannot orphan a resource, factory or task', async () => {
-  for (const kind of ['defer', 'own', 'acquire', 'task', 'child']) {
+  // A handle and an acquisition each allocate two signals before registration.
+  for (const [kind, at] of [
+    ['defer', 1], ['defer', 2], ['acquire', 1], ['acquire', 2],
+    ['own', 1], ['task', 1], ['child', 1],
+  ]) {
     const s = new ResourceScope(), child = new ResourceScope()
     let closing, calls = 0
     const action = () => { calls++ }
@@ -51,7 +55,7 @@ test('a close inside registration cannot orphan a resource, factory or task', as
       if (kind === 'task') return s.task('item', action)
       return s.child('item', child)
     }
-    assert.throws(() => duringInit(register, () => { closing = s.close() }, kind === 'acquire' ? 2 : 1),
+    assert.throws(() => duringInit(register, () => { closing = s.close() }, at),
       /clos/, kind)
     assert.deepEqual(await closing, [])
     assert.equal(calls, 0, kind)

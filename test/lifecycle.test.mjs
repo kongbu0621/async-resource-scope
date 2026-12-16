@@ -261,10 +261,41 @@ test('bad registrations never run user code or attach the child', async () => {
   assert.throws(() => s.acquire('bad', action, null), TypeError)
   assert.throws(() => s.own('bad', {}, 1), TypeError)
   assert.throws(() => s.task(1, action), TypeError)
+  assert.throws(() => s.task('bad', c), TypeError)
+  assert.throws(() => s.defer('bad', c), TypeError)
   assert.throws(() => s.defer('bad', undefined), TypeError)
   s.child('valid', c)
   assert.deepEqual(await s.close(), [])
   assert.equal(invoked, 0)
+})
+
+test('retiring successful late tasks keeps empty phases available and failures in order', async () => {
+  const scope = new ResourceScope(), hold = gate(), late = gate(), reached = gate()
+  const events = []
+  scope.defer('hold', () => hold.promise, 0)
+  scope.defer('checkpoint', () => { reached.resolve() }, 10)
+  scope.defer('tail', () => { events.push('tail') }, 30)
+  const pending = scope.close()
+  // The only entries for phases 15 and 20 finish before the drain reaches them.
+  for (const phase of [0, 15, 20]) {
+    scope.task('success', () => {}, phase)
+    scope.task('async success', () => Promise.resolve(), phase)
+  }
+  await nextTurn()
+  scope.task('active', () => late.promise, 20)
+  scope.task('failure', () => { throw 2 }, 20)
+  hold.resolve()
+  await reached.promise
+  assert.deepEqual(events, [])
+  assert.throws(() => scope.task('passed', () => {}, 15), RangeError)
+  scope.task('same', () => { throw 3 }, 20)
+  late.reject(1)
+  assert.deepEqual(await pending, [
+    { resource: 'active', error: 1 },
+    { resource: 'failure', error: 2 },
+    { resource: 'same', error: 3 },
+  ])
+  assert.deepEqual(events, ['tail'])
 })
 
 test('a direct self wait is reported instead of stalling the drain', async () => {

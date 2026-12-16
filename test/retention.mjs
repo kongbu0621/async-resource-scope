@@ -1,12 +1,13 @@
 // Optional V8 diagnostic. GC timing is not part of the public contract.
 // Run after building with: node --expose-gc test/retention.mjs
 import assert from 'node:assert/strict'
+import { createHook } from 'node:async_hooks'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { ResourceScope } from '@kongbu0621/async-resource-scope'
 
 if (!global.gc) throw Error('Run node --expose-gc test/retention.mjs')
 const handles = []
-const refs = { unrelated: [], factory: [], delivery: [], value: [], disposer: [], child: [] }
+const refs = { unrelated: [], factory: [], delivery: [], value: [], disposer: [], child: [], late: [] }
 
 function observe(group, object) {
   refs[group].push(new WeakRef(object))
@@ -78,3 +79,24 @@ for (const h of handles) {
   assert.equal(h.release(), h.release())
   assert.throws(() => h.disown())
 }
+
+// Track only the promises allocated while registering synchronous tasks.
+// An unrelated pending interrupt must not retain those completed tasks.
+const blocked = new ResourceScope(), hold = Promise.withResolvers()
+blocked.defer('hold', () => hold.promise)
+const closing = blocked.close()
+const hook = createHook({
+  init(_id, type, _trigger, resource) {
+    if (type === 'PROMISE') observe('late', resource)
+  },
+})
+hook.enable()
+try {
+  for (let i = 0; i < 10000; i++) blocked.task('done', () => {})
+} finally {
+  hook.disable()
+}
+await sample('blocked')
+hold.resolve()
+assert.deepEqual(await closing, [])
+await sample('drained')
