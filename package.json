@@ -1,0 +1,28 @@
+{
+  "name": "@kongbu0621/async-resource-scope",
+  "version": "0.1.0",
+  "description": "Ordered async resource cleanup with scoped ownership and shared close reports",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kongbu0621/async-resource-scope.git"
+  },
+  "engines": { "node": ">=24" },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "files": ["dist/index.js", "dist/index.d.ts", "examples", "docs/API.md"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && npm run test:types && node --unhandled-rejections=strict --test --test-timeout=30000 test/*.test.mjs",
+    "test:types": "tsc -p test/tsconfig.json",
+    "test:pack": "node test/pack.mjs",
+    "prepack": "npm run build"
+  },
+  "devDependencies": { "@types/node": "24.10.1", "typescript": "5.9.3" }
+}
