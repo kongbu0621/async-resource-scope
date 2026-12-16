@@ -418,3 +418,81 @@ test('delivery follows each owning scope when one parent interrupt wakes two fac
   assert.deepEqual(await closed, [])
   assert.deepEqual(log, ['use', 'nested', 'direct'])
 })
+
+test('only earlier live children block a queued release after out-of-order child completion', async () => {
+  const phases = [-3, -0, 0, 0.25, 1, 2, 99]
+  for (const phase of phases) {
+    const root = new ResourceScope(), gate = Promise.withResolvers(), children = []
+    let calls = 0, target
+    root.defer('hold', () => gate.promise, -4)
+    for (let i = 0; i < 97; i++) {
+      if (i === 48) target = root.defer('target', () => { calls++ }, phase)
+      const at = phases[(i * i + 5 * i + Math.floor(i / 7)) % phases.length]
+      const owner = root.child(String(i), new ResourceScope(), at)
+      children.push({ i, at, owner })
+    }
+    const closing = root.close()
+    // Remove a mix of roots, interior entries and leaves from the wait index.
+    const retired = new Set()
+    for (let step = 0; step < 49; step++) {
+      const index = (step * 41 + 17) % children.length
+      retired.add(index)
+      assert.deepEqual(await children[index].owner.close(), [])
+    }
+    const active = children.filter(c => !retired.has(c.i))
+    for (const c of active) c.owner.task('join', () => target.release())
+    assert.equal(calls, 0)
+    gate.resolve()
+    const report = await closing
+    assert.equal(calls, 1)
+    const expected = active.filter(c => c.at < phase || (c.at === phase && c.i < 48))
+      .sort((a, b) => a.at - b.at || a.i - b.i)
+    assert.deepEqual(report.map(f => f.resource), expected.map(c => c.i + '/join'))
+    for (const item of report) assert.match(item.error.message, /Circular resource wait/)
+  }
+})
+
+test('a shared dependency blocks a queued release exactly when its earliest caller does', async () => {
+  for (const timing of ['earlier phase', 'earlier registration', 'later only']) {
+    const owner = new ResourceScope(), peer = new ResourceScope()
+    const gate = Promise.withResolvers(), linked = Promise.withResolvers(), events = []
+    peer.defer('hold', () => gate.promise)
+    peer.defer('link', () => { events.push('link'); linked.resolve(); return target.release() })
+    const join = () => peer.close()
+    owner.task('late', join, 20)
+    if (timing === 'earlier registration') owner.task('same', join, 10)
+    const target = owner.defer('target', () => { events.push('target') }, 10)
+    if (timing === 'earlier phase') owner.task('first', join, 5)
+    owner.task('tail', join, 10)
+    // Stop the target from running before the peer has checked its edge.
+    const block = Promise.withResolvers()
+    owner.defer('hold', () => block.promise, 0)
+    const closing = owner.close()
+    gate.resolve()
+    await linked.promise
+    assert.deepEqual(events, ['link'])
+    block.resolve()
+    assert.deepEqual(await closing, [])
+    assert.deepEqual(events, ['link', 'target'])
+    const report = await peer.close()
+    assert.deepEqual(report.map(f => f.resource), timing === 'later only' ? [] : ['link'])
+    for (const item of report) assert.match(item.error.message, /Circular resource wait/)
+  }
+})
+
+test('removing a later child keeps an earlier dependency visible across different branches', async () => {
+  const root = new ResourceScope(), hold = Promise.withResolvers()
+  root.defer('hold', () => hold.promise, -1)
+  // Removing 30 moves 3 under 20 in the wait heap. It must move up
+  // before the search for predecessors of 10 can prune later branches.
+  const children = [0, 20, 1, 30, 40, 2, 3].map(phase =>
+    root.child(String(phase), new ResourceScope(), phase))
+  const target = root.defer('stop', () => {}, 10)
+  const closing = root.close()
+  assert.deepEqual(await children[3].close(), [])
+  children[6].task('back', () => target.release())
+  hold.resolve()
+  const report = await closing
+  assert.deepEqual(report.map(item => item.resource), ['3/back'])
+  assert.match(report[0].error.message, /Circular resource wait/)
+})

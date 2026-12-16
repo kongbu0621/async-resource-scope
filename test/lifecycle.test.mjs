@@ -298,6 +298,16 @@ test('retiring successful late tasks keeps empty phases available and failures i
   assert.deepEqual(events, ['tail'])
 })
 
+test('reusing the last scheduled phase cannot lose a failure behind an empty group', async () => {
+  const s = new ResourceScope(), hold = gate(), cause = Error('last')
+  s.defer('hold', () => hold.promise)
+  const closing = s.close()
+  s.task('done', () => {}, 10)
+  s.task('last', () => { throw cause }, 10)
+  hold.resolve()
+  assert.deepEqual(await closing, [{ resource: 'last', error: cause }])
+})
+
 test('a direct self wait is reported instead of stalling the drain', async () => {
   const s = new ResourceScope()
   const handle = s.defer('own release', () => handle.release())

@@ -413,3 +413,30 @@ test('batched and interleaved phase insertions match numeric order and FIFO ties
   assert.equal(report.length, expected.length)
   for (const [index, item] of report.entries()) assert.equal(item.error, expected[index])
 })
+
+test('shared waits span sparse phases, unrelated live work and concurrent owners', async () => {
+  const owner = new ResourceScope(), other = new ResourceScope()
+  const gate = Promise.withResolvers(), events = [], count = 20000
+  const first = owner.defer('first', () => { events.push('first') }, 10)
+  const second = owner.defer('second', () => { events.push('second') }, 10)
+  for (let i = 0; i < count; i++) owner.task('before', () => gate.promise, 5)
+  owner.defer('start', () => {
+    for (let i = 0; i < count; i++) {
+      const handle = i % 2 ? first : second
+      owner.task('after', () => handle.release(), 10 + i)
+    }
+    owner.task('cycle', () => second.release(), 9)
+  }, 0)
+  const closing = owner.close()
+  // A second level of callers joins the whole close while both sets
+  // of waits on the first owner are still pending.
+  for (let i = 0; i < count; i++) other.task('join', () => owner.close())
+  const joined = other.close()
+  assert.deepEqual(events, [])
+  gate.resolve()
+  const report = await closing
+  assert.deepEqual(report.map(f => f.resource), ['cycle'])
+  assert.match(report[0].error.message, /Circular resource wait/)
+  assert.deepEqual(events, ['first', 'second'])
+  assert.deepEqual(await joined, [])
+})

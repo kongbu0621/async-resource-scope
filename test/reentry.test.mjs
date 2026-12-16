@@ -328,3 +328,73 @@ test('an executor starting after another tree paused invalidates the earlier anc
   for (const owner of [driver, a, b]) assert.deepEqual(await owner.close(), [])
   assert.deepEqual(events, ['y', 'x', 'a', 'b'])
 })
+
+test('manual interrupt waits for earlier starts in its tree and claims the handle immediately', async () => {
+  for (const kind of ['task', 'factory', 'release']) {
+    for (const depth of [0, 1, 2]) for (const timing of ['unwind', 'executor']) {
+      const root = new ResourceScope(), driver = new ResourceScope()
+      let owner = root
+      for (let i = 0; i < depth; i++) owner = owner.child('child', new ResourceScope())
+      const stop = new AbortController(), events = [], cause = Error(kind)
+      const interrupt = root.defer('stop', () => { events.push('stop'); stop.abort(); throw cause })
+      const listen = () => {
+        events.push('listen')
+        return new Promise(resolve => stop.signal.addEventListener('abort', () => resolve(7), { once: true }))
+      }
+      const early = kind === 'release' ? owner.defer('early', listen) : undefined
+      const launch = () => early ? early.release() : kind === 'task'
+        ? owner.task(kind, listen)
+        : owner.acquire(kind, listen, value => { events.push(value) })
+      let released, repeated, transfer, closing, work
+      const cancel = () => {
+        released = interrupt.release()
+        repeated = interrupt.release()
+        try { interrupt.disown() } catch (error) { transfer = error }
+        closing = root.close()
+      }
+      queueMicrotask(() => { events.push('writer') })
+      if (timing === 'executor') {
+        work = duringInit(launch, cancel, early ? 1 : kind === 'task' ? 2 : 5)
+      } else {
+        driver.task('outer', () => {
+          nest(driver, 63, () => { work = launch() })
+          cancel()
+        })
+      }
+      assert.deepEqual(events, ['listen', 'stop'], [kind, depth, timing].join('/'))
+      assert.equal(released, repeated)
+      assert.equal(released, interrupt.release())
+      assert.match(transfer.message, /already released/)
+      assert.equal(closing, root.close())
+      assert.deepEqual(await driver.close(), [])
+      await released
+      // The direct child starts closing in this turn. Its own child is
+      // still open when delivery resumes, before the child drain runs.
+      if (kind === 'factory' && depth === 2) assert.equal(await work, 7)
+      else if (kind === 'factory') await assert.rejects(work, /owner began closing/, timing + depth)
+      else await work
+      assert.deepEqual(await closing, [{ resource: 'stop', error: cause }])
+      assert.deepEqual(events, kind === 'factory' ? ['listen', 'stop', 'writer', 7] : ['listen', 'stop', 'writer'])
+    }
+  }
+})
+
+test('queued manual releases preserve their order, detect mutual waits and leave other trees inline', async () => {
+  const driver = new ResourceScope(), scope = new ResourceScope(), other = new ResourceScope()
+  const events = []
+  const a = scope.defer('a', () => { events.push('a'); return b.release() })
+  const b = scope.defer('b', () => { events.push('b'); return a.release() })
+  const independent = other.defer('other', () => { events.push('other') })
+  driver.task('outer', () => {
+    nest(driver, 63, () => { void a.release() })
+    void b.release()
+    void independent.release()
+    events.push('returned')
+  })
+  assert.deepEqual(events, ['other', 'returned', 'a', 'b'])
+  const report = await scope.close()
+  assert.deepEqual(report.map(e => e.resource), ['b'])
+  assert.match(report[0].error.message, /Circular resource wait/)
+  assert.deepEqual(await driver.close(), [])
+  assert.deepEqual(await other.close(), [])
+})

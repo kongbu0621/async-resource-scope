@@ -18,9 +18,18 @@ export interface ResourceHandle {
 type Action = () => void | PromiseLike<void>
 type Dispose<T> = (value: T) => void | PromiseLike<void>
 
-interface Entry {
-  readonly name: string
+interface Position {
   readonly phase: number
+  readonly order: number
+  index: number
+}
+
+interface Group extends Position {
+  readonly entries: Set<Entry>
+}
+
+interface Entry extends Position {
+  readonly name: string
   // The drain joins only this private signal. A handle may expose a
   // separate promise to its callers, never the owner's completion.
   readonly completion: PromiseWithResolvers<void>
@@ -45,6 +54,13 @@ interface Delivery {
   waiting: Dependency | undefined
 }
 const operations = new WeakMap<object, Dependency>()
+
+// A close waits for every unfinished entry. A queued release only waits
+// for its predecessors, including earlier registrations in the same phase.
+function precedes(candidate: Position, queued: Position): boolean {
+  return candidate.phase < queued.phase ||
+    (candidate.phase === queued.phase && candidate.order < queued.order)
+}
 
 // Public calls can synchronously start more work, including new factories.
 // Bound that call stack without handing control to an unrelated microtask.
@@ -101,44 +117,94 @@ function cleanup<T>(value: T, release: Dispose<T>): Action {
   return () => release(value)
 }
 
-// During close, late tasks can introduce phases in batches or one at a
-// time. Keep one heap key per scheduled group. FIFO stays in the group.
-class PhaseQueue {
-  readonly #heap: number[] = []
+// The phase schedule and the index of live waits share one ordering.
+// Only the latter needs removal at arbitrary positions as promises settle.
+// A position belongs to at most one heap at a time.
+class OrderedQueue<T extends Position> {
+  readonly #heap: T[] = []
 
-  add(phase: number): void {
-    const heap = this.#heap
-    let i = heap.length
-    while (i > 0) {
-      const parent = Math.floor((i - 1) / 2)
-      if (heap[parent]! <= phase) break
-      heap[i] = heap[parent]!
-      i = parent
-    }
-    heap[i] = phase
+  get first(): T | undefined { return this.#heap[0] }
+
+  #put(index: number, item: T): void {
+    this.#heap[index] = item
+    item.index = index
   }
 
-  take(): number {
-    const heap = this.#heap
-    const first = heap[0]!, last = heap.pop()!
-    if (!heap.length) return first
-    let i = 0
-    while (2 * i + 1 < heap.length) {
-      let child = 2 * i + 1
-      if (child + 1 < heap.length && heap[child + 1]! < heap[child]!) child++
-      if (last <= heap[child]!) break
-      heap[i] = heap[child]!
-      i = child
+  #up(index: number, item: T): void {
+    while (index > 0) {
+      const parent = Math.floor((index - 1) / 2)
+      const above = this.#heap[parent]!
+      if (!precedes(item, above)) break
+      this.#put(index, above)
+      index = parent
     }
-    heap[i] = last
+    this.#put(index, item)
+  }
+
+  add(item: T): void {
+    this.#up(this.#heap.length, item)
+  }
+
+  take(): T {
+    const first = this.first!
+    this.remove(first)
     return first
   }
+
+  remove(item: T): void {
+    const heap = this.#heap
+    let i = item.index
+    const last = heap.pop()!
+    item.index = -1
+    if (item === last) return
+    if (precedes(last, item)) {
+      this.#up(i, last)
+      return
+    }
+    while (2 * i + 1 < heap.length) {
+      let child = 2 * i + 1
+      if (child + 1 < heap.length && precedes(heap[child + 1]!, heap[child]!)) child++
+      if (!precedes(heap[child]!, last)) break
+      this.#put(i, heap[child]!)
+      i = child
+    }
+    this.#put(i, last)
+  }
+
+  // Prune the whole subtree when its minimum is too late. The graph
+  // needs membership only, never a sorted copy of the waiting entries.
+  *before(limit?: Position): Iterable<T> {
+    if (!limit) {
+      yield* this.#heap
+      return
+    }
+    const pending = [0]
+    while (pending.length) {
+      const i = pending.pop()!
+      const item = this.#heap[i]
+      if (!item || !precedes(item, limit)) continue
+      yield item
+      pending.push(2 * i + 1, 2 * i + 2)
+    }
+  }
+}
+
+// All entries waiting on the same operation contribute one graph edge.
+// A queued release depends on it only if the earliest caller precedes it.
+class Callers extends OrderedQueue<Entry> implements Position {
+  index = -1
+  constructor(readonly target: Dependency) { super() }
+  get phase(): number { return this.first!.phase }
+  get order(): number { return this.first!.order }
 }
 
 /** One owner. Smaller phases drain first, with FIFO order within a phase. */
 export class ResourceScope {
-  #groups = new Map<number, Set<Entry>>()
-  #phases = new PhaseQueue()
+  readonly #groups = new Map<number, Group>()
+  #nextOrder = 0
+  readonly #callers = new Map<Dependency, Callers>()
+  readonly #waits = new OrderedQueue<Callers>()
+  readonly #phases = new OrderedQueue<Group>()
   #current = -Infinity
   // Only between accepting a direct start and calling its callback. No
   // reference stays in this set while awaiting the returned promise.
@@ -171,28 +237,51 @@ export class ResourceScope {
 
     let group = this.#groups.get(phase)
     if (!group) {
-      group = new Set()
+      group = { phase, order: 0, index: -1, entries: new Set() }
       this.#groups.set(phase, group)
-      if (this.#state === 'closing') this.#phases.add(phase)
+      if (this.#state === 'closing') this.#phases.add(group)
     }
     const entry: Entry = {
-      name, phase, action, completion,
+      name, phase, order: this.#nextOrder++, index: -1, action, completion,
       failures: [], finished: false, waiting: undefined,
     }
-    group.add(entry)
+    group.entries.add(entry)
     return entry
+  }
+
+  // Update the outer index only with nonempty groups. Detach a group
+  // before changing its first caller, since that caller supplies its key.
+  #setWait(entry: Entry, target: Dependency | undefined): void {
+    if (entry.waiting) {
+      const group = this.#callers.get(entry.waiting)!
+      this.#waits.remove(group)
+      group.remove(entry)
+      if (group.first) this.#waits.add(group)
+      else this.#callers.delete(entry.waiting)
+    }
+    entry.waiting = target
+    if (target) {
+      let group = this.#callers.get(target)
+      if (group) this.#waits.remove(group)
+      else {
+        group = new Callers(target)
+        this.#callers.set(target, group)
+      }
+      group.add(entry)
+      this.#waits.add(group)
+    }
   }
 
   #finish(entry: Entry): void {
     entry.finished = true
     entry.action = undefined
-    entry.waiting = undefined
+    this.#setWait(entry, undefined)
     // A blocked drain may keep receiving late tasks. Retire successes even
     // then, but retain the scheduled group and the positions of failures.
     if (!entry.failures.length) {
       const group = this.#groups.get(entry.phase)!
-      group.delete(entry)
-      if (!group.size && this.#state === 'open') this.#groups.delete(entry.phase)
+      group.entries.delete(entry)
+      if (!group.entries.size && this.#state === 'open') this.#groups.delete(entry.phase)
     }
     if (entry.released) {
       operations.delete(entry.released.promise)
@@ -203,7 +292,7 @@ export class ResourceScope {
 
   // A callback can introduce a wait, but so can attaching an existing
   // subtree. Check the prospective edge before changing either owner.
-  static #assertAcyclic(source: Entry | Delivery | ResourceScope, target: Dependency): void {
+  #assertAcyclic(target: Dependency, source?: Entry, delivery?: Delivery): void {
     const pending = [target]
     const visited = new Set<Dependency>()
     while (pending.length) {
@@ -211,39 +300,37 @@ export class ResourceScope {
       if (visited.has(next)) continue
       visited.add(next)
       if ('waiting' in next) {
-        if (next === source) throw new Error('Circular resource wait.')
+        if (next === delivery) throw new Error('Circular resource wait.')
         if (next.waiting) pending.push(next.waiting)
         continue
       }
       const { scope, entry } = next
-      // Waiting on an active release alone does not wait for its scope.
-      if ((entry ?? scope) === source) throw new Error('Circular resource wait.')
-      if (entry?.waiting) pending.push(entry.waiting)
-      if (entry && !entry.action) continue // already running or complete
-      for (const [phase, group] of scope.#groups) {
-        if (entry && phase > entry.phase) continue
-        for (const candidate of group) {
-          // The Set is the drain's FIFO. Nothing after a queued release
-          // in its group can block it, no matter how many tasks join it.
-          if (candidate === entry) break
-          if (candidate.finished) continue
-          if (candidate === source) throw new Error('Circular resource wait.')
-          if (candidate.waiting) pending.push(candidate.waiting)
-        }
+      if (entry) {
+        if (entry === source) throw new Error('Circular resource wait.')
+        if (entry.waiting) pending.push(entry.waiting)
+        // An active release no longer waits on its queue.
+        if (!entry.action) continue
       }
+      // The proposed edge is not in the index yet. Attaching a child
+      // (no source entry) is circular only if we reach this whole scope.
+      if (scope === this && (!entry || (source && precedes(source, entry)))) {
+        throw new Error('Circular resource wait.')
+      }
+      for (const group of scope.#waits.before(entry)) pending.push(group.target)
     }
   }
 
   // Foreign promises (including async wrappers) are opaque.
-  #checkWait(source: Entry | Delivery, value: unknown): void {
+  #checkWait(source: Entry, value: unknown, delivery?: Delivery): void {
     if (value === null || typeof value !== 'object') return
     let target = operations.get(value)
     if (!target) return
     // A known factory edge never changes targets. Flatten direct chains
     // while keeping a reference to any factory that has yet to start.
     if ('waiting' in target && target.waiting) target = target.waiting
-    ResourceScope.#assertAcyclic(source, target)
-    source.waiting = target
+    this.#assertAcyclic(target, source, delivery)
+    if (delivery) delivery.waiting = target
+    this.#setWait(source, target)
   }
 
   #invoke(entry: Entry, action: Action): ReturnType<Action> {
@@ -260,7 +347,7 @@ export class ResourceScope {
     }
   }
 
-  // Resolve ancestry only if a drain actually overlaps pending starts.
+  // Resolve ancestry only if a cleanup actually overlaps pending starts.
   // Reuse it across unrelated cleanups until membership or ownership changes.
   #hasPendingStart(): boolean {
     if (this.#starting) return true
@@ -307,8 +394,12 @@ export class ResourceScope {
       return
     }
     if (direct) {
+      // A manual release may itself be the only interrupt. Claim it now,
+      // but queue its callback behind starts accepted before this call.
+      // Check before counting this release so it never waits for itself.
+      const afterSetup = entry.released !== undefined && this.#hasPendingStart()
       const run = this.#claimStart(action)
-      startWork(() => { void this.#execute(entry, run) })
+      startWork(() => { void this.#execute(entry, run) }, afterSetup)
     } else void this.#execute(entry, action)
   }
 
@@ -368,9 +459,9 @@ export class ResourceScope {
     const dependency = { scope: child }
     // An open scope can already be a shutdown dependency through its
     // parent, even though its own close has not started yet.
-    if (this.#parent) ResourceScope.#assertAcyclic(this, dependency)
+    if (this.#parent) this.#assertAcyclic(dependency)
     const entry = this.#register(name, child, phase, completion)
-    entry.waiting = dependency
+    this.#setWait(entry, dependency)
     child.#parent = { scope: this, entry }
     ResourceScope.#startAncestors = undefined
     return child
@@ -394,13 +485,12 @@ export class ResourceScope {
     }, phase, this.#prepareOwned())
 
     const delivery: Delivery = { waiting: undefined }
-    entry.waiting = delivery
     operations.set(result.promise, delivery)
 
     const prepared = (dispose: Action | undefined) => {
       operations.delete(result.promise)
       delivery.waiting = undefined
-      entry.waiting = undefined
+      this.#setWait(entry, undefined)
       // If the drain has already claimed the slot it alone finishes it.
       if (entry.action) {
         if (dispose) entry.action = dispose
@@ -413,7 +503,7 @@ export class ResourceScope {
       let value: T
       try {
         const raw = startFactory()
-        this.#checkWait(delivery, raw)
+        this.#checkWait(entry, raw, delivery)
         value = await (isPromise(raw) ? nativeSettlement<T>(raw) : raw)
       } catch (error) {
         prepared(undefined)
@@ -446,7 +536,7 @@ export class ResourceScope {
     if (this.#state !== 'open') return
     this.#state = 'closing'
     operations.set(this.#result.promise, { scope: this })
-    for (const phase of this.#groups.keys()) this.#phases.add(phase)
+    for (const group of this.#groups.values()) this.#phases.add(group)
     // Publish CLOSING immediately, even when the drain must start later.
     const report: CleanupFailure[] = []
     const begin = () => { void this.#drain(report, begin).catch(this.#result.reject) }
@@ -468,13 +558,13 @@ export class ResourceScope {
 
   async #drain(report: CleanupFailure[], resume: () => void): Promise<void> {
     while (this.#groups.size) {
-      const phase = this.#phases.take()
-      const group = this.#groups.get(phase)!
-      for (const entry of group) {
+      const group = this.#phases.take()
+      const { phase } = group
+      for (const entry of group.entries) {
         // Even a previous cleanup may have queued a start. Resume in the
         // same turn, before advancing the phase or firing an interrupt.
         if (this.#hasPendingStart()) {
-          this.#phases.add(phase)
+          this.#phases.add(group)
           startWork(resume, true)
           return
         }
@@ -484,7 +574,7 @@ export class ResourceScope {
         if (!entry.finished) await entry.completion.promise
         if (entry.failures.length) {
           for (const item of entry.failures) report.push(item)
-          group.delete(entry) // A resumed drain must not report it twice.
+          group.entries.delete(entry) // A resumed drain must not report it twice.
         }
       }
       this.#groups.delete(phase)
