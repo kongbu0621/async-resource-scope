@@ -289,3 +289,127 @@ test('20,000 late tasks can join one queued release without hiding a real cycle'
   assert.deepEqual(report.map(item => item.resource), ['back edge'])
   assert.match(report[0].error.message, /Circular resource wait/)
 })
+
+test('4,000 nested task and factory starts preserve context, delivery and release order', async () => {
+  const { AsyncLocalStorage } = await import('node:async_hooks')
+  const context = new AsyncLocalStorage()
+  const n = 4000, ids = Array.from({ length: n }, (_, i) => i)
+  for (const kind of ['task', 'factory']) {
+    const scope = new ResourceScope(), starts = [], released = [], results = []
+    const gate = Promise.withResolvers()
+    const visit = i => context.run(i, () => {
+      const run = () => {
+        starts.push(context.getStore())
+        if (i + 1 < n) visit(i + 1)
+      }
+      if (kind === 'task') {
+        scope.task(String(i), () => { run(); return gate.promise })
+      } else {
+        results[i] = scope.acquire(String(i), () => {
+          run()
+          return Promise.resolve(i)
+        }, value => { released.push(value) })
+      }
+    })
+    queueMicrotask(() => { starts.push('writer') })
+    visit(0)
+    assert.deepEqual(starts, ids)
+    assert.equal(context.getStore(), undefined)
+    if (kind === 'factory') assert.deepEqual(await Promise.all(results), ids)
+    else scope.own('held', 'file', value => { released.push(value) })
+    const closing = scope.close()
+    if (kind === 'task') assert.deepEqual(released, [])
+    gate.resolve()
+    assert.deepEqual(await closing, [])
+    assert.deepEqual(released, kind === 'task' ? ['file'] : ids)
+    assert.deepEqual(starts, [...ids, 'writer'])
+  }
+})
+
+test('a queued task or factory starts before an interrupt requested during stack unwind', async () => {
+  for (const kind of ['task', 'factory']) {
+    const scope = new ResourceScope(), events = [], gate = Promise.withResolvers()
+    let delivery, closing
+    scope.defer('interrupt', () => { events.push('interrupt'); gate.resolve(42) })
+    const work = () => { events.push('start'); return gate.promise }
+    // At the inline limit the next callback is claimed but must wait for
+    // the stack to unwind. Request close from a shallower frame.
+    const frame = depth => scope.task('frame', () => {
+      if (depth < 64) frame(depth + 1)
+      else if (kind === 'task') scope.task('last', work)
+      else delivery = scope.acquire('last', work, value => { events.push(value) })
+      if (depth === 1) closing = scope.close()
+    })
+    frame(1)
+    assert.equal(closing, scope.close())
+    assert.deepEqual(events, ['start', 'interrupt'])
+    if (kind === 'factory') await assert.rejects(delivery, /owner began closing/)
+    assert.deepEqual(await closing, [])
+    assert.deepEqual(events, kind === 'task' ? ['start', 'interrupt'] : ['start', 'interrupt', 42])
+  }
+})
+
+test('a factory chain crossing the inline limit distinguishes delivery, failure and a direct cycle', async () => {
+  for (const mode of ['success', 'failure', 'cycle', 'close']) {
+    const s = new ResourceScope(), gate = Promise.withResolvers(), cause = Error('factory')
+    const released = [], size = 500
+    let root
+    function link(i) {
+      return s.acquire(String(i), () => {
+        if (i + 1 < size) return link(i + 1)
+        if (mode === 'cycle') return root
+        if (mode === 'close') return s.close()
+        return gate.promise
+      }, () => { released.push(i) })
+    }
+    s.task('reader', () => {
+      root = link(0)
+      return root
+    })
+    if (mode === 'success') gate.resolve()
+    if (mode === 'failure') gate.reject(cause)
+    if (mode === 'success') {
+      assert.equal(await root, undefined)
+      assert.deepEqual(released, [])
+      assert.deepEqual(await s.close(), [])
+      assert.deepEqual(released, Array.from({ length: size }, (_, i) => i))
+    } else {
+      let error
+      await assert.rejects(root, e => {
+        error = e
+        return mode === 'failure' ? e === cause : /Circular resource wait/.test(e.message)
+      })
+      const report = await s.close()
+      assert.deepEqual(report, [{ resource: 'reader', error }])
+      assert.equal(report[0].error, error)
+      assert.deepEqual(released, [])
+    }
+  }
+})
+
+test('batched and interleaved phase insertions match numeric order and FIFO ties', async () => {
+  const s = new ResourceScope(), expected = []
+  // Include negative phases, signed zeros, fractions and finite extremes.
+  const phases = [-Number.MAX_VALUE, -0, 0, Number.MIN_VALUE, 0.5, Number.MAX_VALUE]
+  const fail = phase => {
+    const error = { phase, position: expected.length }
+    expected.push(error)
+    return () => { throw error }
+  }
+  s.defer('batch', () => {
+    for (let i = 0; i < 20000; i++) s.task('batch', fail(i), i)
+    for (const phase of phases) s.task('ties', fail(phase), phase)
+  }, -Number.MAX_VALUE)
+  for (let i = 4999; i >= 0; i--) {
+    const action = fail(i)
+    s.defer('insert', () => {
+      s.task('current', fail(i), i)
+      s.task('next', fail(i + 0.5), i + 0.5)
+      action()
+    }, i)
+  }
+  const report = await s.close()
+  expected.sort((a, b) => a.phase - b.phase || a.position - b.position)
+  assert.equal(report.length, expected.length)
+  for (const [index, item] of report.entries()) assert.equal(item.error, expected[index])
+})

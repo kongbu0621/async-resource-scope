@@ -34,13 +34,19 @@ interface Entry {
 // Promise identity is shared across scopes from this module, without a
 // global list of live scopes. A scope depends on all its unfinished entries.
 // A queued release also depends on everything ordered before that release.
-interface Dependency {
+type Dependency = Delivery | {
   readonly scope: ResourceScope
   readonly entry?: Entry
 }
+// A factory can be queued before its direct dependency is known. Readers
+// wait on this node only until delivery, never on the later disposer.
+interface Delivery {
+  readonly entry?: never
+  waiting: Dependency | undefined
+}
 const operations = new WeakMap<object, Dependency>()
 
-// Public release/close calls can synchronously start the next cleanup.
+// Public calls can synchronously start more work, including new factories.
 // Bound that call stack without handing control to an unrelated microtask.
 // Only already-claimed starts spill. Their completions and wait edges still
 // belong to the original entries, regardless of which frame runs them.
@@ -48,10 +54,13 @@ const maxInlineDepth = 64
 let inlineDepth = 0
 const pendingStarts: Array<() => void> = []
 
-function startCleanup(start: () => void): void {
-  if (inlineDepth >= maxInlineDepth) {
-    // The caller may leave its async context before the outer frame drains.
-    pendingStarts.push(AsyncLocalStorage.bind(start))
+function startWork(start: () => void, afterSetup = false): void {
+  if (inlineDepth >= maxInlineDepth || afterSetup) {
+    // Binding can itself trigger a synchronous async hook. Reserve this
+    // position first so a reentrant close cannot jump ahead of this start.
+    const position = pendingStarts.length
+    pendingStarts.push(start)
+    pendingStarts[position] = AsyncLocalStorage.bind(start)
     return
   }
   inlineDepth++
@@ -92,11 +101,46 @@ function cleanup<T>(value: T, release: Dispose<T>): Action {
   return () => release(value)
 }
 
+// During close, late tasks can introduce phases in batches or one at a
+// time. Keep one heap key per scheduled group. FIFO stays in the group.
+class PhaseQueue {
+  readonly #heap: number[] = []
+
+  add(phase: number): void {
+    const heap = this.#heap
+    let i = heap.length
+    while (i > 0) {
+      const parent = Math.floor((i - 1) / 2)
+      if (heap[parent]! <= phase) break
+      heap[i] = heap[parent]!
+      i = parent
+    }
+    heap[i] = phase
+  }
+
+  take(): number {
+    const heap = this.#heap
+    const first = heap[0]!, last = heap.pop()!
+    if (!heap.length) return first
+    let i = 0
+    while (2 * i + 1 < heap.length) {
+      let child = 2 * i + 1
+      if (child + 1 < heap.length && heap[child + 1]! < heap[child]!) child++
+      if (last <= heap[child]!) break
+      heap[i] = heap[child]!
+      i = child
+    }
+    heap[i] = last
+    return first
+  }
+}
+
 /** One owner. Smaller phases drain first, with FIFO order within a phase. */
 export class ResourceScope {
   #groups = new Map<number, Set<Entry>>()
-  #order: number[] = []
+  #phases = new PhaseQueue()
   #current = -Infinity
+  #starting = 0
   #parent: { scope: ResourceScope, entry: Entry } | undefined
   #state: 'open' | 'closing' | 'closed' = 'open'
   // Promise allocation can synchronously invoke instrumentation. The first
@@ -125,13 +169,7 @@ export class ResourceScope {
     if (!group) {
       group = new Set()
       this.#groups.set(phase, group)
-      // Only tasks can introduce a new phase during the drain. The current
-      // group stays live so same-phase arrivals append to its Set iterator.
-      if (this.#state === 'closing') {
-        let i = this.#order.length
-        while (i && this.#order[i - 1]! < phase) i--
-        this.#order.splice(i, 0, phase)
-      }
+      if (this.#state === 'closing') this.#phases.add(phase)
     }
     const entry: Entry = {
       name, phase, action, completion,
@@ -161,13 +199,18 @@ export class ResourceScope {
 
   // A callback can introduce a wait, but so can attaching an existing
   // subtree. Check the prospective edge before changing either owner.
-  static #assertAcyclic(source: Entry | ResourceScope, target: Dependency): void {
+  static #assertAcyclic(source: Entry | Delivery | ResourceScope, target: Dependency): void {
     const pending = [target]
     const visited = new Set<Dependency>()
     while (pending.length) {
       const next = pending.pop()!
       if (visited.has(next)) continue
       visited.add(next)
+      if ('waiting' in next) {
+        if (next === source) throw new Error('Circular resource wait.')
+        if (next.waiting) pending.push(next.waiting)
+        continue
+      }
       const { scope, entry } = next
       // Waiting on an active release alone does not wait for its scope.
       if ((entry ?? scope) === source) throw new Error('Circular resource wait.')
@@ -188,10 +231,13 @@ export class ResourceScope {
   }
 
   // Foreign promises (including async wrappers) are opaque.
-  #checkWait(source: Entry, value: unknown): void {
+  #checkWait(source: Entry | Delivery, value: unknown): void {
     if (value === null || typeof value !== 'object') return
-    const target = operations.get(value)
+    let target = operations.get(value)
     if (!target) return
+    // A known factory edge never changes targets. Flatten direct chains
+    // while keeping a reference to any factory that has yet to start.
+    if ('waiting' in target && target.waiting) target = target.waiting
     ResourceScope.#assertAcyclic(source, target)
     source.waiting = target
   }
@@ -210,7 +256,18 @@ export class ResourceScope {
     }
   }
 
-  #start(entry: Entry, early = false): void {
+  // The executor's own promise and context binding may trigger close
+  // before we can call the user. Once inside the callback, a deliberate
+  // close must still start immediately, including on a direct wait cycle.
+  #claimStart<T>(callback: () => T): () => T {
+    this.#starting++
+    return () => {
+      this.#starting--
+      return callback()
+    }
+  }
+
+  #start(entry: Entry, direct = false): void {
     const action = entry.action
     if (!action) return
     // The completion promise exists and the action is claimed before any
@@ -221,8 +278,10 @@ export class ResourceScope {
       action.#beginClose(true)
       return
     }
-    if (early) startCleanup(() => { void this.#execute(entry, action) })
-    else void this.#execute(entry, action)
+    if (direct) {
+      const run = this.#claimStart(action)
+      startWork(() => { void this.#execute(entry, run) })
+    } else void this.#execute(entry, action)
   }
 
   async #execute(entry: Entry, action: Action): Promise<void> {
@@ -298,49 +357,54 @@ export class ResourceScope {
     callable(factory)
     callable(release)
     const ready = Promise.withResolvers<Action | undefined>()
+    const result = Promise.withResolvers<T>()
+    void result.promise.catch(() => {})
     const entry: Entry = this.#register(name, async () => {
       const action = await ready.promise
       if (action) await this.#invoke(entry, action)
     }, phase, this.#prepareOwned())
 
-    const deliver = async () => {
-      let dispose: Action | undefined
-      try {
-        const raw = factory()
-        this.#checkWait(entry, raw)
-        const value = await (isPromise(raw) ? nativeSettlement<T>(raw) : raw)
-        dispose = cleanup(value, release)
-        // Never join disposal: an earlier task may await this rejection.
-        if (this.#state !== 'open') throw new Error('Resource acquisition completed after its owner began closing.')
-        return value
-      } finally {
-        // A failed factory owns nothing. A drain that already claimed the
-        // entry is waiting on ready, never on the caller's delivery promise.
-        entry.waiting = undefined
-        if (entry.action) {
-          if (dispose) entry.action = dispose
-          else this.#finish(entry)
-        }
-        ready.resolve(dispose)
+    const delivery: Delivery = { waiting: undefined }
+    entry.waiting = delivery
+    operations.set(result.promise, delivery)
+
+    const prepared = (dispose: Action | undefined) => {
+      operations.delete(result.promise)
+      delivery.waiting = undefined
+      entry.waiting = undefined
+      // If the drain has already claimed the slot it alone finishes it.
+      if (entry.action) {
+        if (dispose) entry.action = dispose
+        else this.#finish(entry)
       }
+      ready.resolve(dispose)
     }
-    const result = deliver()
-    // A direct chain of acquisitions waits on the original factory only.
-    // Alias that dependency, never the (potentially much later) disposal.
-    if (entry.waiting) {
-      operations.set(result, entry.waiting)
-      const forget = () => { operations.delete(result) }
-      void result.then(forget, forget)
-    } else {
-      void result.catch(() => {})
+    const startFactory = this.#claimStart(factory)
+    const deliver = async () => {
+      let value: T
+      try {
+        const raw = startFactory()
+        this.#checkWait(delivery, raw)
+        value = await (isPromise(raw) ? nativeSettlement<T>(raw) : raw)
+      } catch (error) {
+        prepared(undefined)
+        result.reject(error)
+        return
+      }
+      // Never join disposal: an earlier task may await this rejection.
+      const accepted = this.#state === 'open'
+      prepared(cleanup(value, release))
+      if (accepted) result.resolve(value)
+      else result.reject(new Error('Resource acquisition completed after its owner began closing.'))
     }
-    return result
+    startWork(() => { void deliver() })
+    return result.promise
   }
 
   /** Start immediately. Include the whole lifetime of any borrowed resource. */
   task(name: string, action: Action, phase = 100): void {
     callable(action)
-    this.#start(this.#register(name, action, phase, Promise.withResolvers<void>()))
+    this.#start(this.#register(name, action, phase, Promise.withResolvers<void>()), true)
   }
 
   /** All callers share this promise, including reentrant callers. */
@@ -353,11 +417,11 @@ export class ResourceScope {
     if (this.#state !== 'open') return
     this.#state = 'closing'
     operations.set(this.#result.promise, { scope: this })
-    this.#order = [...this.#groups.keys()].sort((a, b) => b - a)
+    for (const phase of this.#groups.keys()) this.#phases.add(phase)
     // Publish CLOSING immediately, even when the drain must start later.
     const begin = () => { void this.#drain().catch(this.#result.reject) }
     if (nested) void Promise.resolve().then(begin)
-    else startCleanup(begin)
+    else startWork(begin, this.#starting > 0)
   }
 
   // Both independent and parent-driven closes publish to the same slot
@@ -374,8 +438,8 @@ export class ResourceScope {
 
   async #drain(): Promise<void> {
     const report: CleanupFailure[] = []
-    while (this.#order.length) {
-      const phase = this.#order.pop()!
+    while (this.#groups.size) {
+      const phase = this.#phases.take()
       this.#current = phase
       for (const entry of this.#groups.get(phase)!) {
         this.#start(entry)
