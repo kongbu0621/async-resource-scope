@@ -72,6 +72,18 @@ function callable(value: unknown): void {
   if (typeof value !== 'function') throw new TypeError('Expected a callback.')
 }
 
+// Called only for branded promises. Await uses the intrinsic settlement
+// path for ordinary local promises, but may invoke a shadowed .then on a
+// subclass or a promise from another realm. Observe its real state instead.
+function nativeSettlement<T>(value: PromiseLike<T>): PromiseLike<T> {
+  if (Object.getPrototypeOf(value) === Promise.prototype && !Object.hasOwn(value, 'constructor')) {
+    return value
+  }
+  return new Promise<T>((resolve, reject) => {
+    Promise.prototype.then.call(value, resolve, reject)
+  })
+}
+
 function failure(resource: string, error: unknown): CleanupFailure {
   return Object.freeze({ resource, error })
 }
@@ -89,15 +101,25 @@ export class ResourceScope {
   #current = -Infinity
   #parent: { scope: ResourceScope, entry: Entry } | undefined
   #nextIndex = 0
-  #closing: Promise<CleanupReport> | undefined
-  #closed = false
+  #state: 'open' | 'closing' | 'closed' = 'open'
+  // Promise allocation can synchronously invoke instrumentation. The first
+  // close must be able to publish its identity without allocating anything.
+  readonly #result = Promise.withResolvers<CleanupReport>()
 
   #assertOpen(): void {
-    if (this.#closing) throw new Error('Resource scope is closing or closed.')
+    if (this.#state !== 'open') throw new Error('Resource scope is closing or closed.')
   }
 
-  #register(name: string, action: Action, phase: number): Entry {
-    if (this.#closed) throw new Error('Resource scope is closed.')
+  // Allocate before validating ownership. No promise creation or callback
+  // may separate the last state/ancestry check from committing the entry.
+  #prepareOwned(): PromiseWithResolvers<void> {
+    const completion = Promise.withResolvers<void>()
+    this.#assertOpen()
+    return completion
+  }
+
+  #register(name: string, action: Action, phase: number, completion: PromiseWithResolvers<void>): Entry {
+    if (this.#state === 'closed') throw new Error('Resource scope is closed.')
     if (typeof name !== 'string') throw new TypeError('Expected a resource name.')
     callable(action)
     if (!Number.isFinite(phase)) throw new RangeError('Expected a finite phase.')
@@ -109,16 +131,15 @@ export class ResourceScope {
       this.#groups.set(phase, group)
       // Only tasks can introduce a new phase during the drain. The current
       // group stays live so same-phase arrivals append to its Set iterator.
-      if (this.#closing) {
+      if (this.#state === 'closing') {
         let i = this.#order.length
         while (i && this.#order[i - 1]! < phase) i--
         this.#order.splice(i, 0, phase)
       }
     }
     const entry: Entry = {
-      name, phase, action, index: this.#nextIndex++,
+      name, phase, action, completion, index: this.#nextIndex++,
       failures: [], finished: false, waiting: undefined,
-      completion: Promise.withResolvers<void>(),
     }
     group.add(entry)
     return entry
@@ -132,7 +153,7 @@ export class ResourceScope {
     entry.completion.resolve()
     // Do not retain settled work in a long-lived open scope. Failed entries
     // stay in their original positions to keep error order deterministic.
-    if (!this.#closing && !entry.failures.length) {
+    if (this.#state === 'open' && !entry.failures.length) {
       const group = this.#groups.get(entry.phase)!
       group.delete(entry)
       if (!group.size) this.#groups.delete(entry.phase)
@@ -177,7 +198,8 @@ export class ResourceScope {
     this.#checkWait(entry, result)
     // Let await observe native settlement directly. Fluent synchronous APIs
     // may return a non-thenable object, which must not introduce a yield.
-    if (!result || isPromise(result)) return result
+    if (!result) return
+    if (isPromise(result)) return nativeSettlement<void>(result)
     const then = result.then
     if (typeof then === 'function') {
       // Read a foreign getter once and preserve the original receiver.
@@ -207,8 +229,7 @@ export class ResourceScope {
 
   /** Register an interrupt (default phase 0) or an explicitly phased cleanup. */
   defer(name: string, action: Action, phase = 0): ResourceHandle {
-    this.#assertOpen()
-    const entry = this.#register(name, action, phase)
+    const entry = this.#register(name, action, phase, this.#prepareOwned())
     operations.set(entry.completion.promise, { scope: this, entry })
     return ResourceScope.#handle(entry.completion.promise)
   }
@@ -219,7 +240,7 @@ export class ResourceScope {
     return {
       release: () => {
         const active = operations.get(completed)
-        if (active?.entry && !active.scope.#closing) active.scope.#start(active.entry, true)
+        if (active?.entry && active.scope.#state === 'open') active.scope.#start(active.entry, true)
         return completed
       },
       disown: () => {
@@ -240,7 +261,7 @@ export class ResourceScope {
 
   /** Attach a single open child. Its phases are local to the child. */
   child(name: string, child: ResourceScope, phase = 200): ResourceScope {
-    this.#assertOpen()
+    const completion = this.#prepareOwned()
     child.#assertOpen()
     if (child.#parent) throw new Error('Child scope already has a parent.')
     for (let ancestor: ResourceScope | undefined = this; ancestor; ancestor = ancestor.#parent?.scope) {
@@ -250,7 +271,7 @@ export class ResourceScope {
     // An open scope can already be a shutdown dependency through its
     // parent, even though its own close promise does not exist yet.
     if (this.#parent) ResourceScope.#assertAcyclic(this, dependency)
-    const entry = this.#register(name, async () => { await child.#beginClose(true) }, phase)
+    const entry = this.#register(name, async () => { await child.#beginClose(true) }, phase, completion)
     entry.waiting = dependency
     child.#parent = { scope: this, entry }
     return child
@@ -263,24 +284,23 @@ export class ResourceScope {
     release: Dispose<T>,
     phase = 200,
   ): Promise<T> {
-    this.#assertOpen()
     callable(factory)
     callable(release)
     const ready = Promise.withResolvers<Action | undefined>()
     const entry: Entry = this.#register(name, async () => {
       const action = await ready.promise
       if (action) await this.#invoke(entry, action)
-    }, phase)
+    }, phase, this.#prepareOwned())
 
     const deliver = async () => {
       let dispose: Action | undefined
       try {
         const raw = factory()
         this.#checkWait(entry, raw)
-        const value = await raw
+        const value = await (isPromise(raw) ? nativeSettlement<T>(raw) : raw)
         dispose = cleanup(value, release)
         // Never join disposal: an earlier task may await this rejection.
-        if (this.#closing) throw new Error('Resource acquisition completed after its owner began closing.')
+        if (this.#state !== 'open') throw new Error('Resource acquisition completed after its owner began closing.')
         return value
       } finally {
         // A failed factory owns nothing. A drain that already claimed the
@@ -308,7 +328,7 @@ export class ResourceScope {
 
   /** Start immediately. Include the whole lifetime of any borrowed resource. */
   task(name: string, action: Action, phase = 100): void {
-    this.#start(this.#register(name, action, phase))
+    this.#start(this.#register(name, action, phase, Promise.withResolvers<void>()))
   }
 
   /** All callers share this promise, including reentrant callers. */
@@ -317,21 +337,15 @@ export class ResourceScope {
   }
 
   #beginClose(nested: boolean): Promise<CleanupReport> {
-    if (this.#closing) return this.#closing
-    const result = Promise.withResolvers<CleanupReport>()
-    this.#closing = result.promise
-    operations.set(result.promise, { scope: this })
+    if (this.#state !== 'open') return this.#result.promise
+    this.#state = 'closing'
+    operations.set(this.#result.promise, { scope: this })
     this.#order = [...this.#groups.keys()].sort((a, b) => b - a)
     // Publish CLOSING immediately, even when the drain must start later.
-    const begin = () => {
-      void this.#drain().then(report => {
-        result.resolve(report)
-        this.#completeParentEntry(report)
-      }, result.reject)
-    }
+    const begin = () => { void this.#drain().catch(this.#result.reject) }
     if (nested) void Promise.resolve().then(begin)
     else startCleanup(begin)
-    return result.promise
+    return this.#result.promise
   }
 
   // Deliver failures to the original slot before any close waiter resumes.
@@ -347,7 +361,7 @@ export class ResourceScope {
     if (entry.action) scope.#finish(entry)
   }
 
-  async #drain(): Promise<CleanupReport> {
+  async #drain(): Promise<void> {
     const report: CleanupFailure[] = []
     while (this.#order.length) {
       const phase = this.#order.pop()!
@@ -360,8 +374,11 @@ export class ResourceScope {
       }
       this.#groups.delete(phase)
     }
-    operations.delete(this.#closing!)
-    this.#closed = true
-    return Object.freeze(report)
+    // Finish the parent slot in the same turn as the child. Deferring this
+    // to a .then() would make an already closed child yield the parent drain.
+    operations.delete(this.#result.promise)
+    this.#state = 'closed'
+    this.#completeParentEntry(report)
+    this.#result.resolve(Object.freeze(report))
   }
 }

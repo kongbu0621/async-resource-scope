@@ -411,3 +411,38 @@ test('a shadowed then cannot finish a native promise before the actual work sett
     assert.deepEqual(events, ['tail'])
   }
 })
+
+test('foreign and subclassed native promises cannot deliver a fake value or finish work early', async () => {
+  const { runInNewContext } = await import('node:vm')
+  class Derived extends Promise {}
+  for (const create of [() => Derived.withResolvers(), () => runInNewContext('Promise.withResolvers()')]) {
+    const owner = new ResourceScope(), factory = create(), reader = create(), dispose = create()
+    const value = {}, fake = {}, events = []
+    for (const job of [factory, reader, dispose]) job.promise.then = done => done(fake)
+    const delivery = owner.acquire('item', () => factory.promise, item => {
+      events.push(item)
+      return dispose.promise
+    })
+    owner.task('reader', () => reader.promise)
+    owner.defer('tail', () => { events.push('tail') }, 300)
+    let delivered = false
+    delivery.then(() => { delivered = true }, () => {})
+    await nextTurn()
+    assert.equal(delivered, false)
+    const closing = owner.close()
+    factory.resolve(value)
+    await assert.rejects(delivery, /owner began closing/)
+    await nextTurn()
+    assert.deepEqual(events, [])
+    reader.resolve()
+    await nextTurn()
+    assert.equal(events.length, 1)
+    assert.equal(events[0], value)
+    const cause = Error('real rejection')
+    dispose.reject(cause)
+    const report = await closing
+    assert.deepEqual(report, [{ resource: 'item', error: cause }])
+    assert.equal(report[0].error, cause)
+    assert.deepEqual(events, [value, 'tail'])
+  }
+})
