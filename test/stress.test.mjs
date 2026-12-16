@@ -127,3 +127,114 @@ test('seeded interleavings match an independent registration and disposal log', 
     }
   }
 })
+
+test('3,000 directly chained early releases finish once without yielding to a queued writer', async () => {
+  const scope = new ResourceScope(), seen = []
+  const handles = []
+  for (let i = 0; i < 3000; i++) {
+    handles.push(scope.defer(String(i), () => {
+      seen.push(i)
+      return handles[i + 1]?.release()
+    }))
+  }
+  queueMicrotask(() => { seen.push('writer') })
+  const done = handles[0].release()
+  assert.deepEqual(seen, handles.map((_, i) => i))
+  assert.equal(handles[0].release(), done)
+  await done
+  assert.deepEqual(await scope.close(), [])
+  assert.equal(seen.length, 3001)
+  assert.equal(seen.at(-1), 'writer')
+})
+
+test('3,000 directly chained close calls publish a single completion for each scope', async () => {
+  const scopes = Array.from({ length: 3000 }, () => new ResourceScope())
+  const seen = []
+  for (const [i, s] of scopes.entries()) {
+    s.defer('next', () => {
+      seen.push(i)
+      return scopes[i + 1]?.close()
+    })
+  }
+  const closed = scopes[0].close()
+  assert.deepEqual(seen, scopes.map((_, i) => i))
+  assert.equal(closed, scopes[0].close())
+  assert.deepEqual(await closed, [])
+  for (const s of scopes) assert.deepEqual(await s.close(), [])
+  assert.equal(seen.length, scopes.length)
+})
+
+test('deep reentry preserves claims and detects a cycle across release and close boundaries', async () => {
+  for (const size of [63, 64, 65, 129, 3000]) {
+    const source = new ResourceScope(), other = new ResourceScope()
+    const calls = [], handles = []
+    for (let i = 0; i < size; i++) {
+      handles.push(source.defer(String(i), () => {
+        calls.push(i)
+        if (i + 1 === size) return other.close()
+        const result = handles[i + 1].release()
+        assert.equal(handles[i + 1].release(), result)
+        assert.throws(() => handles[i + 1].disown())
+        return result
+      }))
+    }
+    other.defer('loop', () => handles[0].release())
+    other.defer('tail', () => { calls.push('tail') })
+    await handles[0].release()
+    // The broken edge may be on either side. Only both reports imply that
+    // the other scope's tail has also finished.
+    const failures = [...await source.close(), ...await other.close()]
+    assert.deepEqual(calls, [...handles.keys(), 'tail'])
+    assert.equal(failures.length, 1)
+    assert.match(failures[0].error.message, /Circular resource wait/)
+  }
+})
+
+// Independent oracle for a graph where each node has at most one successor.
+// Each traversal can discover at most one cycle, and a visited path is final.
+function countCycles(next) {
+  const done = new Set()
+  let cycles = 0
+  for (const start of next.keys()) {
+    let node = start
+    const path = new Set()
+    while (node < next.length && !done.has(node)) {
+      if (path.has(node)) {
+        cycles++
+        break
+      }
+      path.add(node)
+      node = next[node]
+    }
+    for (const item of path) done.add(item)
+  }
+  return cycles
+}
+
+test('all five-node direct wait graphs report exactly one error per cycle', async () => {
+  const size = 5, choices = size + 1 // each node may also have no successor
+  for (let code = 0; code < choices ** size; code++) {
+    const next = Array.from({ length: size }, (_, i) => Math.floor(code / choices ** i) % choices)
+    const expected = countCycles(next)
+    const s = new ResourceScope(), calls = Array(size).fill(0)
+    const handles = next.map((j, i) => s.defer(String(i), () => {
+      calls[i]++
+      return handles[j]?.release()
+    }))
+    await Promise.all(handles.map(h => h.release()))
+    const errors = await s.close()
+    assert.equal(errors.length, expected, JSON.stringify(next))
+    assert.ok(calls.every(n => n === 1))
+    for (const item of errors) assert.match(item.error.message, /Circular resource wait/)
+
+    const scopes = next.map(() => new ResourceScope())
+    next.forEach((j, i) => scopes[i].defer(String(i), () => {
+      calls[i]++
+      return scopes[j]?.close()
+    }))
+    const nested = (await Promise.all(scopes.map(owner => owner.close()))).flat()
+    assert.equal(nested.length, expected, JSON.stringify(next))
+    assert.ok(calls.every(n => n === 2))
+    for (const item of nested) assert.match(item.error.message, /Circular resource wait/)
+  }
+})

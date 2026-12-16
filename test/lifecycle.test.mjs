@@ -324,3 +324,26 @@ test('direct cycle from a factory is rejected, a cycle from a late disposer is a
   assert.deepEqual(failures.map(f => f.resource), ['item'])
   assert.match(failures[0].error.message, /Circular resource wait/)
 })
+
+test('retained handles still join their original completion after terminal cleanup', async () => {
+  const s = new ResourceScope(), cause = Error('failed')
+  let calls = 0
+  const transferred = s.defer('moved', () => assert.fail('moved'))
+  transferred.disown()
+  const early = s.defer('early', () => { calls++; throw cause })
+  const sync = s.defer('sync', () => { calls++ })
+  const pending = s.defer('async', async () => { await Promise.resolve(); calls++ })
+  const completed = [transferred.release(), early.release()]
+  const closing = s.close()
+  completed.push(sync.release(), pending.release())
+  const report = await closing
+  for (const [i, h] of [transferred, early, sync, pending].entries()) {
+    const { release, disown } = h
+    assert.equal(release(), completed[i])
+    assert.throws(disown)
+    assert.equal(await release(), undefined)
+  }
+  assert.deepEqual(report, [{ resource: 'early', error: cause }])
+  assert.equal(report, await s.close())
+  assert.equal(calls, 3)
+})

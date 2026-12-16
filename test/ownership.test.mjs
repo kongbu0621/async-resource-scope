@@ -214,3 +214,62 @@ test('a direct delivery wait never implies a dependency on later disposal', asyn
   assert.deepEqual(await a.close(), [])
   assert.deepEqual(calls, ['released'])
 })
+
+test('attaching work that already waits on the closing ancestor must fail before ownership changes', async () => {
+  const root = new ResourceScope(), fallback = new ResourceScope()
+  const branch = root.child('branch', new ResourceScope())
+  const open = branch.child('open', new ResourceScope())
+  const gate = Promise.withResolvers(), calls = []
+  root.defer('hold', () => gate.promise)
+  const closed = root.close()
+  const candidate = new ResourceScope()
+  candidate.task('waiting', () => closed)
+  candidate.own('file', {}, () => { calls.push('fallback') })
+
+  assert.throws(() => open.child('bad', candidate), /Circular resource wait/)
+  fallback.child('valid', candidate)
+  open.own('live', {}, () => { calls.push('original') })
+  gate.resolve()
+  assert.deepEqual(await closed, [])
+  assert.deepEqual(calls, ['original'])
+  assert.deepEqual(await fallback.close(), [])
+  assert.deepEqual(calls, ['original', 'fallback'])
+})
+
+test('a new subtree may wait on an earlier ancestor release, but not one queued after the branch', async () => {
+  for (const phase of [10, 200, 300]) {
+    const root = new ResourceScope()
+    const branch = root.child('branch', new ResourceScope(), 200)
+    const gate = Promise.withResolvers(), events = []
+    root.defer('hold', () => gate.promise)
+    const release = root.defer('handle', () => { events.push('handle') }, phase)
+    const closing = root.close()
+    const subtree = new ResourceScope()
+    const leaf = subtree.child('leaf', new ResourceScope())
+    leaf.task('wait', () => release.release())
+    leaf.own('value', 1, () => { events.push('leaf') })
+
+    if (phase < 200) branch.child('earlier', subtree)
+    else assert.throws(() => branch.child('later', subtree), /Circular resource wait/)
+    gate.resolve()
+    assert.deepEqual(await closing, [])
+    assert.deepEqual(events, phase < 200 ? ['handle', 'leaf'] : ['handle'])
+    assert.deepEqual(await subtree.close(), [])
+    assert.deepEqual(events, ['handle', 'leaf'])
+  }
+})
+
+test('a pending early release from an open parent does not imply waiting on parent close', async () => {
+  const root = new ResourceScope(), calls = []
+  const open = root.child('open', new ResourceScope())
+  const gate = Promise.withResolvers()
+  const active = open.defer('running', () => gate.promise)
+  const subtree = new ResourceScope()
+  subtree.task('wait', () => active.release())
+  subtree.own('file', {}, () => { calls.push('clean') })
+  open.child('valid', subtree)
+  const closing = root.close()
+  gate.resolve()
+  assert.deepEqual(await closing, [])
+  assert.deepEqual(calls, ['clean'])
+})
