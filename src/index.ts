@@ -140,6 +140,10 @@ export class ResourceScope {
   #groups = new Map<number, Set<Entry>>()
   #phases = new PhaseQueue()
   #current = -Infinity
+  // Only between accepting a direct start and calling its callback. No
+  // reference stays in this set while awaiting the returned promise.
+  static readonly #startingScopes = new Set<ResourceScope>()
+  static #startAncestors: WeakSet<ResourceScope> | undefined
   #starting = 0
   #parent: { scope: ResourceScope, entry: Entry } | undefined
   #state: 'open' | 'closing' | 'closed' = 'open'
@@ -256,13 +260,37 @@ export class ResourceScope {
     }
   }
 
+  // Resolve ancestry only if a drain actually overlaps pending starts.
+  // Reuse it across unrelated cleanups until membership or ownership changes.
+  #hasPendingStart(): boolean {
+    if (this.#starting) return true
+    if (!ResourceScope.#startingScopes.size) return false
+    if (!ResourceScope.#startAncestors) {
+      const ancestors = new WeakSet<ResourceScope>()
+      for (const start of ResourceScope.#startingScopes) {
+        for (let owner = start.#parent?.scope; owner; owner = owner.#parent?.scope) {
+          if (ancestors.has(owner)) break
+          ancestors.add(owner)
+        }
+      }
+      ResourceScope.#startAncestors = ancestors
+    }
+    return ResourceScope.#startAncestors.has(this)
+  }
+
   // The executor's own promise and context binding may trigger close
   // before we can call the user. Once inside the callback, a deliberate
   // close must still start immediately, including on a direct wait cycle.
   #claimStart<T>(callback: () => T): () => T {
-    this.#starting++
+    if (++this.#starting === 1) {
+      ResourceScope.#startingScopes.add(this)
+      ResourceScope.#startAncestors = undefined
+    }
     return () => {
-      this.#starting--
+      if (--this.#starting === 0) {
+        ResourceScope.#startingScopes.delete(this)
+        ResourceScope.#startAncestors = undefined
+      }
       return callback()
     }
   }
@@ -344,6 +372,7 @@ export class ResourceScope {
     const entry = this.#register(name, child, phase, completion)
     entry.waiting = dependency
     child.#parent = { scope: this, entry }
+    ResourceScope.#startAncestors = undefined
     return child
   }
 
@@ -419,9 +448,10 @@ export class ResourceScope {
     operations.set(this.#result.promise, { scope: this })
     for (const phase of this.#groups.keys()) this.#phases.add(phase)
     // Publish CLOSING immediately, even when the drain must start later.
-    const begin = () => { void this.#drain().catch(this.#result.reject) }
+    const report: CleanupFailure[] = []
+    const begin = () => { void this.#drain(report, begin).catch(this.#result.reject) }
     if (nested) void Promise.resolve().then(begin)
-    else startWork(begin, this.#starting > 0)
+    else startWork(begin)
   }
 
   // Both independent and parent-driven closes publish to the same slot
@@ -436,16 +466,26 @@ export class ResourceScope {
     scope.#finish(entry)
   }
 
-  async #drain(): Promise<void> {
-    const report: CleanupFailure[] = []
+  async #drain(report: CleanupFailure[], resume: () => void): Promise<void> {
     while (this.#groups.size) {
       const phase = this.#phases.take()
-      this.#current = phase
-      for (const entry of this.#groups.get(phase)!) {
+      const group = this.#groups.get(phase)!
+      for (const entry of group) {
+        // Even a previous cleanup may have queued a start. Resume in the
+        // same turn, before advancing the phase or firing an interrupt.
+        if (this.#hasPendingStart()) {
+          this.#phases.add(phase)
+          startWork(resume, true)
+          return
+        }
+        this.#current = phase
         this.#start(entry)
         // A sequence of synchronous cleanups must finish before yielding.
         if (!entry.finished) await entry.completion.promise
-        for (const item of entry.failures) report.push(item)
+        if (entry.failures.length) {
+          for (const item of entry.failures) report.push(item)
+          group.delete(entry) // A resumed drain must not report it twice.
+        }
       }
       this.#groups.delete(phase)
     }

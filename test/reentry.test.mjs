@@ -179,3 +179,152 @@ test('a deliberate close from inside a running callback keeps immediate interrup
     if (report.length) assert.match(report[0].error.message, /Circular resource wait/)
   }
 })
+
+// Nest only the setup calls. The outer driver is not an owner of the
+// resource tree, and can finish independently of each listening callback.
+function nest(driver, count, run) {
+  driver.task('frame', () => {
+    if (count === 1) run()
+    else nest(driver, count - 1, run)
+  })
+}
+
+test('ancestor interrupts wait for accepted starts, including newly attached subtrees', async () => {
+  for (const kind of ['task', 'factory', 'release']) {
+    for (const timing of ['attached', 'attach later', 'executor']) {
+      const root = new ResourceScope(), branch = new ResourceScope(), driver = new ResourceScope()
+      const leaf = branch.child('leaf', new ResourceScope())
+      if (timing !== 'attach later') root.child('branch', branch)
+      const events = [], stop = new AbortController(), cause = Error(kind)
+      let closing, result
+      root.defer('stop', () => { events.push('stop'); stop.abort() })
+      const start = () => {
+        events.push('start')
+        return new Promise(resolve => stop.signal.addEventListener('abort', () => resolve(1), { once: true }))
+      }
+      const handle = kind === 'release' ? leaf.defer('release', start) : undefined
+      const launch = () => {
+        if (handle) return handle.release()
+        if (kind === 'task') return leaf.task(kind, start)
+        return leaf.acquire(kind, start, () => { events.push('disposed'); throw cause })
+      }
+      const close = () => { closing = root.close() }
+      queueMicrotask(() => { events.push('writer') })
+      if (timing === 'executor') {
+        result = duringInit(launch, close, handle ? 1 : kind === 'task' ? 2 : 5)
+      } else {
+        driver.task('outer', () => {
+          nest(driver, 63, () => { result = launch() })
+          if (timing === 'attach later') {
+            // Another drain has already queried the old ownership tree.
+            const other = new ResourceScope()
+            other.defer('probe', () => {})
+            other.close()
+            root.child('branch', branch)
+          }
+          close()
+        })
+      }
+      assert.deepEqual(events, ['start', 'stop'], kind + '/' + timing)
+      assert.equal(root.close(), closing)
+      assert.deepEqual(await driver.close(), [])
+      if (kind === 'factory') assert.equal(await result, 1)
+      else await result
+      const report = await closing
+      assert.deepEqual(report, kind === 'factory' ? [{ resource: 'branch/leaf/factory', error: cause }] : [])
+      assert.deepEqual(events, kind === 'factory' ? ['start', 'stop', 'writer', 'disposed'] : ['start', 'stop', 'writer'])
+    }
+  }
+})
+
+test('an active drain resumes at the unprocessed entry and does not advance the phase too soon', async () => {
+  for (const nested of [false, true]) {
+    for (const phase of [5, 20]) {
+      const root = new ResourceScope(), driver = new ResourceScope()
+      const worker = nested ? root.child('child', new ResourceScope()) : root
+      const events = [], stop = new AbortController(), causes = [Error('first'), Error('late'), Error('last')]
+      root.defer('first', () => {
+        events.push('first')
+        nest(driver, 63, () => worker.task('listener', () => {
+          events.push('listen')
+          if (phase === 20) root.task('late', () => { throw causes[1] }, 10)
+          return new Promise(resolve => stop.signal.addEventListener('abort', resolve, { once: true }))
+        }))
+        throw causes[0]
+      }, 5)
+      root.defer('stop', () => { events.push('stop'); stop.abort(); throw causes[2] }, phase)
+      queueMicrotask(() => { events.push('writer') })
+      const closing = root.close()
+      assert.deepEqual(events, ['first', 'listen', 'stop'])
+      assert.deepEqual(await driver.close(), [])
+      const report = await closing
+      const expected = phase === 20 ? causes : [causes[0], causes[2]]
+      assert.equal(report.length, expected.length)
+      for (const [i, item] of report.entries()) assert.equal(item.error, expected[i])
+      assert.deepEqual(events, ['first', 'listen', 'stop', 'writer'])
+    }
+  }
+})
+
+test('a queued start in an unrelated tree does not delay an independent close', async () => {
+  const unrelated = new ResourceScope(), driver = new ResourceScope(), closing = new ResourceScope()
+  const events = []
+  closing.defer('stop', () => { events.push('stop') })
+  driver.task('outer', () => {
+    nest(driver, 63, () => unrelated.task('other', () => { events.push('other') }))
+    closing.close()
+    events.push('returned')
+  })
+  assert.deepEqual(await driver.close(), [])
+  assert.deepEqual(await unrelated.close(), [])
+  assert.deepEqual(await closing.close(), [])
+  assert.deepEqual(events, ['stop', 'returned', 'other'])
+})
+
+test('pending ancestry follows each new batch and retires before a later unrelated start', async () => {
+  const driver = new ResourceScope(), other = new ResourceScope()
+  const a = new ResourceScope(), b = new ResourceScope(), events = []
+  const x = a.child('x', new ResourceScope()), y = b.child('y', new ResourceScope())
+  function enqueue(owner, name) {
+    nest(driver, 63, () => owner.task(name, () => { events.push(name) }))
+  }
+  a.defer('a', () => { events.push('a') })
+  b.defer('b', () => { events.push('b') })
+  driver.task('outer', () => {
+    enqueue(x, 'x')
+    a.close()
+    enqueue(y, 'y')
+    b.close()
+    enqueue(other, 'last')
+  })
+  assert.deepEqual(events, ['x', 'a', 'y', 'b', 'last'])
+  for (const owner of [driver, other, a, b]) assert.deepEqual(await owner.close(), [])
+})
+
+test('context binding cannot reverse two starts accepted in the same scope', async () => {
+  const driver = new ResourceScope(), owner = new ResourceScope(), events = []
+  nest(driver, 64, () => {
+    duringInit(
+      () => owner.task('first', () => { events.push('first') }),
+      () => owner.task('second', () => { events.push('second') }),
+      1, type => type !== 'PROMISE',
+    )
+  })
+  assert.deepEqual(await driver.close(), [])
+  assert.deepEqual(await owner.close(), [])
+  assert.deepEqual(events, ['first', 'second'])
+})
+
+test('an executor starting after another tree paused invalidates the earlier ancestry lookup', async () => {
+  const driver = new ResourceScope(), a = new ResourceScope(), b = new ResourceScope(), events = []
+  const x = a.child('x', new ResourceScope()), y = b.child('y', new ResourceScope())
+  a.defer('stop', () => { events.push('a') })
+  b.defer('stop', () => { events.push('b') })
+  driver.task('outer', () => {
+    nest(driver, 63, () => x.task('x', () => { events.push('x') }))
+    a.close()
+    duringInit(() => y.task('y', () => { events.push('y') }), () => b.close(), 2)
+  })
+  for (const owner of [driver, a, b]) assert.deepEqual(await owner.close(), [])
+  assert.deepEqual(events, ['y', 'x', 'a', 'b'])
+})

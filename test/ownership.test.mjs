@@ -399,3 +399,22 @@ test('owner joins actual work even if an observer changes the public promise', a
     assert.equal(report[0].error, cause)
   }
 })
+
+test('delivery follows each owning scope when one parent interrupt wakes two factories', async () => {
+  const root = new ResourceScope(), child = root.child('child', new ResourceScope())
+  const leaf = child.child('leaf', new ResourceScope())
+  const hold = Promise.withResolvers(), stop = Promise.withResolvers(), log = []
+  root.defer('stop', () => { stop.resolve() })
+  child.defer('hold', () => hold.promise)
+  const first = child.acquire('direct', () => stop.promise, () => { log.push('direct') })
+  const second = leaf.acquire('nested', () => stop.promise, () => { log.push('nested') })
+  leaf.task('use', async () => { await second; log.push('use') })
+  const closed = root.close()
+  // The direct owner is closing now. The leaf remains open until its slot.
+  await assert.rejects(first, /owner began closing/)
+  await second
+  assert.deepEqual(log, ['use'])
+  hold.resolve()
+  assert.deepEqual(await closed, [])
+  assert.deepEqual(log, ['use', 'nested', 'direct'])
+})
