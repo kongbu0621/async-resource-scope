@@ -1,23 +1,66 @@
 # async-resource-scope
 
-**异步资源管理**
+**异步资源管理 · v0.1.0**　｜　Node.js 24+　｜　TypeScript ESM　｜　零运行时依赖　｜　MIT
 
-管理异步资源从获取到释放的全过程。多个调用方同时请求关闭、资源在取消后才创建完成，或某个清理动作失败时，调用方都能知道哪些资源已释放、哪些操作需要检查。
+当连接还没建好、读取还没结束，两个入口同时要求退出时，`ResourceScope` 负责等候已登记的工作，并按顺序清理资源。所有关闭调用共享同一个 Promise。某项清理失败时，其余清理继续执行，最终报告保留资源路径和原始错误。
 
-当前版本为 v0.1 设计草案，尚未交付可运行的软件。
+## 从源码运行
 
-## 职责范围
+在本仓根目录使用 Node.js 24 和 npm。TypeScript 已固定为开发依赖。
 
-只处理所有权、释放顺序和错误汇总。业务是否成功、是否重试由调用方判断。
+```sh
+npm ci
+npm test
+node examples/temporary-file.mjs
+node examples/connection.mjs
+npm run test:pack
+```
 
-## 首个验收场景
+`npm test` 执行严格编译、公开类型检查、时序回归和压力测试。`npm run test:pack` 生成临时安装包，在仓库外创建空项目，离线安装，验证依赖树、两个示例和使用方类型检查，退出时移除临时项目。
 
-将异步工厂暂停到关闭开始之后再返回。验证迟到的资源只释放一次，其他资源照常释放，并发关闭共享同一份结果。
+要保留安装包，在本仓执行 `npm pack`。将生成的文件复制到另一个 ESM 项目的根目录，再在该项目执行下列命令。这个过程无需从 npm 注册表下载本组件。
 
-## 设计文档
+```sh
+npm install ./kongbu0621-async-resource-scope-0.1.0.tgz
+```
 
-| 文档 | 关注点 |
-| --- | --- |
-| [需求](docs/REQUIREMENTS.md) | 资源归属、取消和关闭结果 |
-| [架构](docs/ARCHITECTURE.md) | 关闭阶段、资源句柄和并发语义 |
-| [实施方案](docs/IMPLEMENTATION.md) | 通用测试迁移和兼容性验证 |
+## 一个正在读取的连接
+
+```js
+import { ResourceScope } from '@kongbu0621/async-resource-scope'
+
+const scope = new ResourceScope()
+const stop = new AbortController()
+const connection = scope.own('connection', { open: true }, c => { c.open = false })
+scope.defer('interrupt', () => stop.abort())
+scope.task('reader', async () => {
+  await new Promise(resolve => stop.signal.addEventListener('abort', resolve, { once: true }))
+  if (!connection.open) throw Error('连接过早关闭')
+})
+
+const closing = scope.close()
+console.log(closing === scope.close()) // true
+const failures = await closing
+console.log(connection.open, failures.length) // false 0
+```
+
+## 关闭顺序
+
+| 默认阶段 | 方法 | 责任 |
+|---|---|---|
+| 0 | `defer` | 停止生产者或发出中断 |
+| 100 | `task` | 等待使用者的整个异步操作结束 |
+| 200 | `own`、`acquire`、`child` | 销毁资源或关闭下属作用域 |
+
+阶段从小到大，同阶段先登记先处理。任务在登记时立即启动。用 `defer` 登记销毁动作时，显式选用晚于所有使用者的阶段。父任务需要的中断应在父域等待前发出。详见[模拟连接](examples/connection.mjs)和[临时文件](examples/temporary-file.mjs)。
+
+工厂在关闭后才返回时，获取承诺拒绝交付，关闭流程仍负责释放。应在任务外等待 `close()` 并检查报告。组件不能强制停止无响应的外部操作，也无法推断任意异步函数内部隐藏的等待关系。取消方式、业务结果与重试由调用者决定。
+
+## 文档
+
+- [API 与迁移注意事项](docs/API.md)
+- [需求](https://github.com/kongbu0621/async-resource-scope/blob/main/docs/REQUIREMENTS.md)
+- [架构](https://github.com/kongbu0621/async-resource-scope/blob/main/docs/ARCHITECTURE.md)
+- [实施与验收](https://github.com/kongbu0621/async-resource-scope/blob/main/docs/IMPLEMENTATION.md)
+
+实现与回归测试参考固定版本的 [ResourceScope](https://github.com/kongbu0621/web-collector-core/blob/5e08dbb752311439cd537a6bb76b6f15b85e36a1/src/core/resource-scope.ts)，保留 [MIT 许可及版权声明](LICENSE)。旧调用者升级前须检查阶段、获取拒绝时机及子域归属。

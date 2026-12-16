@@ -1,0 +1,216 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { ResourceScope } from '@kongbu0621/async-resource-scope'
+
+test('cycles, duplicate attachments and competing parents leave the original tree intact', async () => {
+  const a = new ResourceScope(), other = new ResourceScope()
+  const b = a.child('b', new ResourceScope())
+  const c = b.child('c', new ResourceScope())
+  assert.throws(() => a.child('self', a))
+  assert.throws(() => b.child('cycle', a))
+  assert.throws(() => c.child('long cycle', a))
+  assert.throws(() => a.child('again', b))
+  assert.throws(() => other.child('steal', b))
+  assert.throws(() => other.child('steal', c))
+  assert.deepEqual(await other.close(), [])
+  const error = Error('nested')
+  let calls = 0
+  c.defer('file', () => { calls++; throw error })
+  b.defer('socket', () => { throw 'socket' })
+  const report = await a.close()
+  assert.equal(calls, 1)
+  assert.deepEqual(report, [
+    { resource: 'b/socket', error: 'socket' },
+    { resource: 'b/c/file', error },
+  ])
+  assert.equal(report[1].error, error)
+  assert.deepEqual(await c.close(), [{ resource: 'file', error }])
+  assert.deepEqual(await b.close(), [{ resource: 'socket', error: 'socket' }, { resource: 'c/file', error }])
+  assert.equal(calls, 1)
+})
+
+test('closing and closed children cannot be attached, even to a new parent', async () => {
+  const parent = new ResourceScope(), child = new ResourceScope()
+  const hold = Promise.withResolvers()
+  child.defer('block', () => hold.promise)
+  const done = child.close()
+  assert.throws(() => parent.child('closing', child))
+  hold.resolve()
+  assert.deepEqual(await done, [])
+  assert.throws(() => parent.child('closed', child))
+  assert.deepEqual(await parent.close(), [])
+})
+
+test('parent and child join one outstanding child close, preserving the original failure', async () => {
+  const parent = new ResourceScope()
+  const child = parent.child('worker', new ResourceScope())
+  const hold = Promise.withResolvers()
+  let calls = 0
+  child.defer('socket', () => { calls++; return hold.promise })
+  const first = child.close(), second = parent.close()
+  assert.equal(first, child.close())
+  assert.equal(second, parent.close())
+  const error = Error('socket')
+  hold.reject(error)
+  assert.deepEqual(await first, [{ resource: 'socket', error }])
+  assert.deepEqual(await second, [{ resource: 'worker/socket', error }])
+  assert.equal(calls, 1)
+})
+
+test('a child begins closing at its entry, not at the start of parent close', async () => {
+  const parent = new ResourceScope()
+  const child = parent.child('sub', new ResourceScope())
+  const end = Promise.withResolvers(), calls = []
+  parent.task('using child', () => end.promise)
+  const closing = parent.close()
+  child.defer('owned', () => { calls.push('nested') })
+  assert.deepEqual(calls, [])
+  end.resolve()
+  assert.deepEqual(await closing, [])
+  assert.deepEqual(calls, ['nested'])
+  assert.throws(() => child.defer('closed', () => {}))
+})
+
+test('multiple registered users keep a shared acquisition alive through their last continuation', async () => {
+  const s = new ResourceScope()
+  const resource = { open: true }
+  const value = s.acquire('shared', async () => resource, file => { file.open = false })
+  const gates = Array.from({ length: 5 }, () => Promise.withResolvers())
+  const log = []
+  for (const [index, gate] of gates.entries()) {
+    s.task('reader', async () => {
+      const file = await value
+      assert.equal(file.open, true)
+      await gate.promise
+      assert.equal(file.open, true)
+      log.push(index)
+    })
+  }
+  await value
+  const closing = s.close()
+  for (const i of [4, 0, 1, 3, 2]) {
+    assert.equal(resource.open, true)
+    gates[i].resolve()
+    await Promise.resolve()
+  }
+  assert.deepEqual(await closing, [])
+  assert.deepEqual(log, [4, 0, 1, 3, 2])
+  assert.equal(resource.open, false)
+})
+
+test('a closing callback returning a later release directly cannot stall its own queue', async () => {
+  for (const phase of [20, 30]) {
+    const scope = new ResourceScope(), calls = []
+    scope.defer('blocker', () => handle.release(), 20)
+    const handle = scope.defer('later', () => { calls.push('later') }, phase)
+    const report = await scope.close()
+    assert.deepEqual(report.map(f => f.resource), ['blocker'])
+    assert.match(report[0].error.message, /wait/)
+    assert.deepEqual(calls, ['later'])
+    await handle.release()
+  }
+})
+
+test('late task can wait on an earlier release but cannot directly wait on a later one', async () => {
+  const s = new ResourceScope(), calls = []
+  s.defer('producer', () => {
+    s.task('after', () => early.release(), 100)
+    s.task('same', () => early.release(), 20)
+    s.task('before', () => late.release(), 100)
+  })
+  const early = s.defer('first', () => { calls.push('first') }, 20)
+  const late = s.defer('second', () => { calls.push('second') }, 200)
+  assert.deepEqual((await s.close()).map(f => f.resource), ['before'])
+  assert.deepEqual(calls, ['first', 'second'])
+})
+
+test('direct ancestor waits are diagnosed at the child path, including later ancestor releases', async () => {
+  const a = new ResourceScope(), b = a.child('b', new ResourceScope())
+  const c = b.child('c', new ResourceScope())
+  let released = false
+  const after = a.defer('after', () => { released = true }, 300)
+  c.defer('root', () => a.close())
+  c.defer('parent', () => b.close())
+  c.defer('later', () => after.release())
+  assert.deepEqual((await a.close()).map(f => f.resource), ['b/c/root', 'b/c/parent', 'b/c/later'])
+  assert.equal(released, true)
+})
+
+test('early releases that return each other do not leave both handles pending', async () => {
+  const s = new ResourceScope()
+  const a = s.defer('a', () => b.release())
+  const b = s.defer('b', () => a.release())
+  await a.release()
+  await b.release()
+  const report = await s.close()
+  assert.equal(report.length, 1)
+  assert.match(report[0].error.message, /wait/)
+})
+
+test('returning a child close and returning the active parent release form a cycle', async () => {
+  const s = new ResourceScope()
+  const child = s.child('inner', new ResourceScope())
+  const handle = s.defer('first', () => child.close())
+  child.defer('nested', () => handle.release())
+  const failures = await s.close()
+  assert.equal(failures.length, 1)
+  assert.match(failures[0].error.message, /wait/)
+})
+
+test('sibling close promises cannot form a direct wait cycle', async () => {
+  const root = new ResourceScope()
+  const a = root.child('a', new ResourceScope())
+  const b = root.child('b', new ResourceScope())
+  const calls = []
+  a.defer('join', () => b.close())
+  b.defer('join', () => a.close())
+  a.defer('file', () => { calls.push('a') })
+  b.defer('file', () => { calls.push('b') })
+  const report = await root.close()
+  assert.deepEqual(calls.sort(), ['a', 'b'])
+  assert.equal(report.length, 1)
+  assert.match(report[0].error.message, /wait/)
+})
+
+test('independent owners may join the same close in an acyclic chain', async () => {
+  const a = new ResourceScope(), b = new ResourceScope(), c = new ResourceScope()
+  const calls = []
+  a.defer('b', () => b.close())
+  a.defer('c', () => c.close())
+  b.defer('c', () => c.close())
+  c.defer('work', () => { calls.push('c') })
+  assert.deepEqual(await a.close(), [])
+  assert.deepEqual(await b.close(), [])
+  assert.deepEqual(calls, ['c'])
+})
+
+test('delivery depends on the factory, including across several direct acquisitions', async () => {
+  const a = new ResourceScope(), b = new ResourceScope(), c = new ResourceScope()
+  const end = Promise.withResolvers()
+  const disposed = []
+  c.defer('hold', () => end.promise)
+  c.defer('loop', () => delivery)
+  const first = a.acquire('first', () => c.close(), () => { disposed.push('first') })
+  const delivery = b.acquire('second', () => first, () => { disposed.push('second') })
+  end.resolve()
+  const report = await delivery
+  assert.equal(report, await c.close())
+  assert.deepEqual(report.map(f => f.resource), ['loop'])
+  assert.match(report[0].error.message, /Circular resource wait/)
+  assert.deepEqual(await b.close(), [])
+  assert.deepEqual(await a.close(), [])
+  assert.deepEqual(disposed, ['second', 'first'])
+})
+
+test('a direct delivery wait never implies a dependency on later disposal', async () => {
+  const a = new ResourceScope(), b = new ResourceScope()
+  const end = Promise.withResolvers()
+  const calls = []
+  b.defer('hold', () => end.promise)
+  const delivery = a.acquire('value', () => b.close(), () => { calls.push('released') })
+  a.task('reader', () => delivery)
+  end.resolve()
+  assert.deepEqual(await delivery, [])
+  assert.deepEqual(await a.close(), [])
+  assert.deepEqual(calls, ['released'])
+})
